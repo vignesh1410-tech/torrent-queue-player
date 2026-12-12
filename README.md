@@ -1,0 +1,133 @@
+# Torrent Queue Player
+
+A Windows video player for watching a long series from torrents on a drive with little free space. Paste a magnet link, pick the episodes, and watch. The app streams the episode you are watching, downloads the next few in the background, and deletes episodes after you have watched them.
+
+It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the app window. Torrents run on [librqbit](https://github.com/ikatson/rqbit).
+
+![Main window](docs/screenshot.png)
+
+## What it does
+
+**Playlist and downloads**
+
+- Add magnet links, `.torrent` files, or local video files and folders. A file chooser lets you tick the episodes you want.
+- Plays an episode while it downloads.
+- Downloads the next 4 episodes ahead (adjustable) and nothing more.
+- Deletes an episode once you have watched 90 % of it (adjustable, can be turned off). One watched episode is kept for uploading to other peers.
+- Filler episodes: type the numbers to leave out, or fetch the list for a show from a filler list site with one click.
+- Stops downloading when free space drops under a limit (default 5 GB).
+- Continues where you left off after a restart.
+- Optional: spread peer connections over several network adapters (Wi-Fi, Ethernet, phone hotspot), with a daily allowance for metered ones.
+
+**Picture**
+
+- Upscaling presets that switch while the video plays: Anime4K (Fast, Balanced, Quality, Ultra, Soft, Denoise), FSRCNNX (Detail), AMD FSR 1, NVIDIA Image Scaling, and NVIDIA RTX Video Super Resolution on RTX cards.
+- Auto picks a preset from the source resolution.
+- Sharpen, anti-ringing, deband and colour controls. Each show keeps its own picture and sound settings.
+- Renders on the graphics adapter you choose, which matters on laptops with two.
+
+**Playback**
+
+- Skip intro and outro per show, from chapter names or from times you set once.
+- English audio and subtitles by default. A track you pick by hand stays picked for the following episodes.
+- Online subtitle search, subtitle style, second subtitle line.
+- Sound enhancers (loudness normaliser, night mode, voice boost), 10-band equaliser.
+- Keyboard layout follows PotPlayer. The full list is in Options, Keyboard shortcuts.
+- Bookmarks, go to time, A-B repeat, screenshots, copy frame to clipboard.
+
+The app never shuts down the computer or puts it to sleep.
+
+## Download
+
+Get the zip from the [Releases](../../releases) page, unpack it anywhere, and run `TorrentQueuePlayer.exe`. There is no installer. Settings, the playlist and downloads stay inside the app folder (`data\` and `downloads\`), so the folder can be moved or copied as a whole.
+
+Requirements: Windows 10 or 11, 64-bit. A dedicated GPU is needed for the heavier presets; Off and Fast run on integrated graphics.
+
+Windows may show a SmartScreen warning because the exe is not signed. Windows Firewall may ask once about incoming connections; these are other peers connecting for uploads (TCP port 42420). Denying it does not stop downloads.
+
+## Build from source
+
+You need:
+
+- Windows 10 or 11, 64-bit
+- [Rust](https://rustup.rs) stable with the MSVC toolchain (edition 2024, tested with 1.100)
+- Visual Studio Build Tools with the "Desktop development with C++" workload
+- PowerShell 5.1 or later
+
+Steps:
+
+```powershell
+git clone https://github.com/vignesh1410-tech/torrent-queue-player.git
+cd torrent-queue-player
+
+# 1. Build the app
+cargo build --release
+
+# 2. Download mpv, the shaders, uosc and thumbfast into dist\ (each file is checked against a pinned SHA-256)
+.\fetch-deps.ps1
+
+# 3. Put the exe and the downloaded parts into one portable folder
+.\package.ps1
+```
+
+The result is `out\TorrentQueuePlayer\`. Run `TorrentQueuePlayer.exe` from there. `package.ps1 -Zip` also writes `out\TorrentQueuePlayer-<version>-win64.zip`.
+
+If the linker fails with `LNK1104` because the path is too long, build into a short folder:
+
+```powershell
+$env:CARGO_TARGET_DIR = "C:\tqp-target"
+cargo build --release
+```
+
+Run the tests with `cargo test`.
+
+### Layout
+
+| Path | Content |
+|---|---|
+| `src\main.rs` | Window, panels, playlist (egui) |
+| `src\backend.rs` | Torrent session, download window, mpv control over JSON IPC, state |
+| `src\stream.rs` | Local HTTP range server that feeds mpv from a torrent while it downloads |
+| `src\net.rs` | SOCKS5 proxy inside the app for the several-networks option |
+| `src\types.rs` | Settings, commands, view types |
+| `assets\portable_config\` | mpv configuration: key bindings, uosc options |
+| `fetch-deps.ps1` | Downloads the pinned third-party parts |
+| `package.ps1` | Assembles the portable folder |
+
+## How it works
+
+- mpv runs as a child process and draws into a child window of the app (`--wid`). The app controls it through mpv's JSON IPC pipe.
+- For an episode that is still downloading, mpv reads from a local HTTP server inside the app. The server reads from librqbit's file stream, which fetches the pieces mpv asks for first.
+- A watched file is not removed from disk while the torrent is active. Its middle is turned into a sparse hole, and the first and last pieces stay, because neighbouring episodes share those pieces.
+
+## Limits
+
+- Windows only.
+- Web-seed-only torrents do not download (librqbit has no web seed support).
+- BitTorrent is not anonymous. Peers see your IP address while you download and upload. librqbit 9.1 does not encrypt peer traffic.
+- RTX Video needs an NVIDIA RTX card and "RTX Video Enhancement: Super Resolution" switched on in the NVIDIA app.
+- DLSS cannot be used for video; it needs motion data from a game engine.
+
+## Use it for content you may download
+
+This is a player and a BitTorrent client. What you download with it is your responsibility. Use it for content you have the right to download and share.
+
+## Third-party parts
+
+The release zip contains these unmodified parts. Their licence texts are in `LICENSES.txt` and `mpv\portable_config\licenses\`.
+
+| Part | Licence | Source |
+|---|---|---|
+| mpv (shinchiro Windows build) | GPL-2.0-or-later | https://github.com/mpv-player/mpv, build: https://github.com/shinchiro/mpv-winbuild-cmake |
+| uosc | LGPL-2.1 | https://github.com/tomasklaen/uosc |
+| thumbfast | MPL-2.0 | https://github.com/po5/thumbfast |
+| Anime4K shaders | MIT | https://github.com/bloc97/Anime4K |
+| FSRCNNX shaders | LGPL-3.0 | https://github.com/igv/FSRCNN-TensorFlow |
+| adaptive-sharpen shader | BSD-2-Clause | https://gist.github.com/igv |
+| FSR and NIS shader ports | MIT | https://gist.github.com/agyild |
+
+The app's own Rust dependencies (librqbit, eframe/egui, tokio and others) are listed in `Cargo.toml`.
+
+## Licence
+
+The source code in this repository is under the MIT licence, see [LICENSE](LICENSE). The bundled third-party parts keep their own licences.

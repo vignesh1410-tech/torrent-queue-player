@@ -1,0 +1,4236 @@
+//! Torrent queue, download window, mpv process + IPC, watched-episode cleanup.
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use librqbit::api::TorrentIdOrHash;
+use librqbit::{AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::net;
+use crate::stream::{self, Registry};
+use crate::types::*;
+
+type Handle = Arc<ManagedTorrent>;
+
+/// TCP port for incoming peers.
+const LISTEN_PORT: u16 = 42420;
+/// One block: a lower speed limit makes librqbit drop the peer instead of slowing it.
+const MIN_LIMIT_BPS: u32 = 16 * 1024;
+
+const VIDEO_EXT: &[&str] = &["mkv", "mp4", "avi", "webm", "mov", "m4v", "ts", "wmv", "flv", "mpg", "mpeg"];
+
+fn shader_files(preset: &str) -> &'static [&'static str] {
+    match preset {
+        "fast" => &["Anime4K_Clamp_Highlights", "Anime4K_Restore_CNN_S", "Anime4K_Upscale_CNN_x2_S"],
+        "balanced" => &[
+            "Anime4K_Clamp_Highlights", "Anime4K_Restore_CNN_M", "Anime4K_Upscale_CNN_x2_M",
+            "Anime4K_AutoDownscalePre_x2", "Anime4K_AutoDownscalePre_x4", "Anime4K_Upscale_CNN_x2_S",
+        ],
+        "quality" => &[
+            "Anime4K_Clamp_Highlights", "Anime4K_Restore_CNN_L", "Anime4K_Upscale_CNN_x2_L",
+            "Anime4K_AutoDownscalePre_x2", "Anime4K_AutoDownscalePre_x4", "Anime4K_Upscale_CNN_x2_M",
+        ],
+        "ultra" => &[
+            "Anime4K_Clamp_Highlights", "Anime4K_Restore_CNN_VL", "Anime4K_Upscale_CNN_x2_VL",
+            "Anime4K_AutoDownscalePre_x2", "Anime4K_AutoDownscalePre_x4", "Anime4K_Upscale_CNN_x2_M",
+        ],
+        "soft" => &[
+            "Anime4K_Clamp_Highlights", "Anime4K_Restore_CNN_Soft_M", "Anime4K_Upscale_CNN_x2_M",
+            "Anime4K_AutoDownscalePre_x2", "Anime4K_AutoDownscalePre_x4", "Anime4K_Upscale_CNN_x2_S",
+        ],
+        "denoise" => &[
+            "Anime4K_Clamp_Highlights", "Anime4K_Upscale_Denoise_CNN_x2_M",
+            "Anime4K_AutoDownscalePre_x2", "Anime4K_AutoDownscalePre_x4", "Anime4K_Upscale_CNN_x2_S",
+        ],
+        // not Anime4K: keeps texture and grain, no denoise
+        "detail" => &["FSRCNNX_x2_16-0-4-1", "adaptive-sharpen"],
+        "detail8" => &["FSRCNNX_x2_8-0-4-1", "adaptive-sharpen"],
+        // vendor upscalers as shaders: run on any GPU
+        "fsr" => &["FSR"],
+        "nis" => &["NVScaler"],
+        _ => &[],
+    }
+}
+
+/// RTX Video is in use for this preset name or custom stack key.
+fn is_rtx(key: &str) -> bool {
+    key == "rtx" || Stack::from_key(key).is_some_and(|s| s.upscale == "rtx")
+}
+
+pub struct Backend {
+    pub view: Arc<Mutex<View>>,
+    pub settings: Settings,
+    /// HWND of the child window mpv renders into (0 = none, mpv opens its own window).
+    pub video_hwnd: Arc<AtomicIsize>,
+    /// mpv's `fullscreen` property; the app window follows it.
+    pub fullscreen: Arc<AtomicBool>,
+    /// Things the on-video menu or a key asked the window to do ("open-file", "toggle-playlist", ...).
+    pub requests: Arc<Mutex<Vec<String>>>,
+    tx: UnboundedSender<Msg>,
+}
+
+impl Backend {
+    pub fn send(&self, c: Cmd) {
+        let _ = self.tx.send(Msg::Cmd(c));
+    }
+}
+
+enum Msg {
+    Cmd(Cmd),
+    Added { src: usize, res: Result<Handle, String> },
+    Prop(String, Value),
+    Eof,
+    /// `script-message tqp <args>` from the on-video controls and menu.
+    Remote(Vec<String>),
+    MpvExit(u64),
+    /// Debounced: draw a paused picture again.
+    Redraw,
+    /// A short text on the video.
+    Note(String),
+    /// A preset change that needs the episode opened again.
+    Preset(String),
+    /// mpv logged that the driver refused RTX Video.
+    VsrFail(String),
+    Filler(FillerResult),
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    sources: Vec<SavedSource>,
+    watched: Vec<String>,
+    resume: HashMap<String, f64>,
+    paused_eps: Vec<String>,
+    pinned: Vec<String>,
+    /// Videos opened from disk (full paths).
+    local: Vec<String>,
+    /// Episode that was open at last exit (key).
+    last: Option<String>,
+    /// Intro and outro skipping for the "Local files" list.
+    local_skips: SkipCfg,
+    /// Opened lately, newest first: what to add again, and a name.
+    recent: Vec<(String, String)>,
+    /// Bookmarks per episode (key), seconds from the start.
+    bookmarks: HashMap<String, Vec<f64>>,
+    /// Bytes moved per network adapter on `net_day` (several networks).
+    net_day: String,
+    net_used: HashMap<String, u64>,
+    /// Picture, sound and subtitle style per show (torrent hash, or "local").
+    profiles: HashMap<String, Profile>,
+    /// Style for a show that has none of its own yet.
+    profile_default: Option<Profile>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct SavedSource {
+    input: String,
+    dir: String,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    skip: String,
+    #[serde(default)]
+    skips: SkipCfg,
+    /// File indexes chosen when the torrent was added; None = every video file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    included: Option<Vec<usize>>,
+}
+
+#[derive(Clone)]
+struct EpFile {
+    file_id: usize,
+    video: bool,
+    name: String,
+    rel: PathBuf,
+    len: u64,
+    number: Option<u32>,
+    /// Where the file starts inside the torrent's data.
+    offset: u64,
+}
+
+struct Source {
+    id: usize,
+    input: String,
+    dir: String,
+    handle: Option<Handle>,
+    hash: String,
+    name: String,
+    error: Option<String>,
+    files: Vec<EpFile>,
+    applied: Option<HashSet<usize>>,
+    skip: String,
+    skip_set: HashSet<u32>,
+    /// Intro and outro skipping for every episode of this source.
+    skips: SkipCfg,
+    paused: bool,
+    /// Every file of the torrent; `files` holds the chosen video files.
+    all: Vec<EpFile>,
+    /// Chosen file indexes; None = every video file.
+    included: Option<HashSet<usize>>,
+    /// Added but its files not confirmed yet: not in the queue, nothing downloads, not saved.
+    fresh: bool,
+    /// The file chooser is open for this torrent.
+    choosing: bool,
+    /// Torrent piece size in bytes (0 until the metadata is known).
+    piece_len: u64,
+    /// The "Local files" list: videos played from disk. No torrent, nothing is ever deleted.
+    local: bool,
+    /// Files were emptied while the torrent was busy: re-check it once nothing plays.
+    stale: bool,
+    /// The torrent lists web seeds (BEP 19), which librqbit cannot use.
+    webseed: bool,
+    added: std::time::Instant,
+}
+
+impl Source {
+    fn is_included(&self, f: &EpFile) -> bool {
+        match &self.included {
+            Some(set) => set.contains(&f.file_id),
+            None => f.video,
+        }
+    }
+
+    /// Rebuilds the episode list from the chosen files.
+    fn select(&mut self) {
+        self.files = self.all.iter().filter(|f| f.video && self.is_included(f)).cloned().collect();
+        self.applied = None;
+    }
+
+    /// Chosen files that are not episodes (subtitles and the like): downloaded with the torrent.
+    fn extras(&self) -> impl Iterator<Item = usize> + '_ {
+        let chosen = self.included.is_some() && !self.fresh;
+        self.all.iter().filter(move |f| chosen && !f.video && self.is_included(f)).map(|f| f.file_id)
+    }
+
+    fn skipped(&self, f: &EpFile) -> bool {
+        f.number.is_some_and(|n| self.skip_set.contains(&n))
+    }
+
+    fn key(&self, f: &EpFile) -> String {
+        format!("{}|{}", self.hash, f.rel.to_string_lossy())
+    }
+}
+
+#[derive(Default)]
+struct Playback {
+    pos: f64,
+    dur: f64,
+    percent: f64,
+    paused: bool,
+    eof: bool,
+    buffering: bool,
+    buffer_percent: f64,
+    /// Timestamp up to which mpv has demuxed data.
+    cache_time: f64,
+    fps: f64,
+    drops: i64,
+    decoder_drops: i64,
+    mistimed: i64,
+    source_fps: f64,
+    display_fps: f64,
+    hwdec: String,
+    size: String,
+    /// Source height in pixels, 0 until known.
+    height: i64,
+    tracks: Vec<Track>,
+    /// When the tracks of this file were first seen and the preferred ones chosen.
+    tracks_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct Track {
+    audio: bool,
+    id: i64,
+    lang: String,
+    title: String,
+    selected: bool,
+}
+
+/// The track a saved choice points at in this file: same language and title, else same
+/// language, else same position.
+fn resolve_pick(tracks: &[&Track], pick: &TrackPick) -> Option<i64> {
+    let lang = |t: &&&Track| !pick.lang.is_empty() && t.lang.eq_ignore_ascii_case(&pick.lang);
+    tracks
+        .iter()
+        .find(|t| lang(t) && t.title == pick.title)
+        .or_else(|| tracks.iter().find(lang))
+        .or_else(|| tracks.get(pick.ordinal))
+        .map(|t| t.id)
+}
+
+/// First track in one of the wanted languages, in order of preference.
+fn resolve_lang(tracks: &[&Track], codes: &[String]) -> Option<i64> {
+    codes.iter().find_map(|c| tracks.iter().find(|t| t.lang.eq_ignore_ascii_case(c)).map(|t| t.id))
+}
+
+/// --alang / --slang value: the saved choice's language first, then the preferred language.
+fn lang_arg(pick: &Option<TrackPick>, lang: &str) -> String {
+    let mut codes: Vec<String> = pick.iter().filter(|p| !p.lang.is_empty()).map(|p| p.lang.to_lowercase()).collect();
+    for c in lang_codes(lang) {
+        if !codes.contains(&c) {
+            codes.push(c);
+        }
+    }
+    codes.join(",")
+}
+
+struct Core {
+    paths: Paths,
+    settings: Settings,
+    session: Arc<Session>,
+    registry: Registry,
+    port: u16,
+    tx: UnboundedSender<Msg>,
+    view: Arc<Mutex<View>>,
+    ctx: egui::Context,
+    sources: Vec<Source>,
+    next_id: usize,
+    watched: HashSet<String>,
+    resume: HashMap<String, f64>,
+    mpv_path: Option<PathBuf>,
+    shader_dir: PathBuf,
+    playing: Option<EpId>,
+    playing_key: String,
+    mpv_gen: u64,
+    ipc: Option<UnboundedSender<String>>,
+    pb: Playback,
+    stop_chain: bool,
+    /// Downloads are stopped by the free-space limit.
+    guard: bool,
+    net: Option<net::Proxy>,
+    net_list: Vec<net::Adapter>,
+    net_counters: HashMap<String, Arc<net::Counters>>,
+    /// Counter values at the last tick, and the smoothed rates (down, up).
+    net_prev: HashMap<String, (u64, u64)>,
+    net_rate: HashMap<String, (f64, f64)>,
+    net_day: String,
+    net_used: HashMap<String, u64>,
+    /// Bytes on disk per torrent, measured every 10 s.
+    disk: HashMap<usize, u64>,
+    profiles: HashMap<String, Profile>,
+    profile_default: Option<Profile>,
+    /// Show whose profile the settings hold now.
+    profile_src: Option<String>,
+    filler: Option<FillerResult>,
+    /// "Next" card for the episode that plays: 0 not shown, 1 shown, 2 cancelled.
+    next_card: u8,
+    next_title: String,
+    message: String,
+    video_hwnd: Arc<AtomicIsize>,
+    fullscreen: Arc<AtomicBool>,
+    /// Episodes whose download the user paused (keys).
+    paused_eps: HashSet<String>,
+    /// Episodes pulled into the download window by hand (keys).
+    pinned: Vec<String>,
+    /// Next was pressed: count the episode as watched whatever its position.
+    force_finish: bool,
+    /// Episode to start once its torrent finished (re)loading.
+    pending_play: Option<EpId>,
+    autoplay_test: bool,
+    /// DXGI adapter name of the NVIDIA GPU, when mpv lists one.
+    adapters: Vec<String>,
+    settings_seq: u64,
+    /// Last time the app itself set volume or mute (ignore mpv echoes shortly after).
+    volume_set: std::cell::Cell<Instant>,
+    test_bg: bool,
+    /// Episode open now or at last exit (key); cleared when it is finished.
+    last: Option<String>,
+    /// Episode to bring back at start, once its torrent has loaded.
+    resume_key: Option<String>,
+    started_at: Instant,
+    ticks: u64,
+    /// The next play() opens paused (continue from last time).
+    start_paused: bool,
+    /// Track ids the app expects mpv to have selected (0 = none); another value means the user switched.
+    expect_aid: std::cell::Cell<i64>,
+    expect_sid: std::cell::Cell<i64>,
+    requests: Arc<Mutex<Vec<String>>>,
+    /// Episode to play once the current one has closed ("previous").
+    after_exit: Option<EpId>,
+    /// Intro and outro skipping of the "Local files" list while that list is empty.
+    local_skips: SkipCfg,
+    recent: Vec<(String, String)>,
+    bookmarks: HashMap<String, Vec<f64>>,
+    /// Skipping state of the file that plays.
+    skip_run: SkipRun,
+    /// Chapters of the file that plays (start time, title); None until mpv reports them.
+    chapters: Option<Vec<(f64, String)>>,
+    /// Last fullscreen change, and how many came from mpv and from the app window (test dump).
+    fs_changed: Instant,
+    fs_count: (u32, u32),
+    /// A paused-picture redraw is already scheduled.
+    redraw_pending: std::cell::Cell<bool>,
+    /// Concrete preset whose shaders mpv has loaded now.
+    applied_shader: std::cell::RefCell<String>,
+    /// Dropped-frame count when the preset last changed, and when: judged 10 s later.
+    drop_watch: std::cell::Cell<Option<(Instant, i64)>>,
+    drop_note: String,
+    /// Scale factor of the RTX Video filter that is set in mpv now (0 = filter not set).
+    vsr_scale: std::cell::Cell<f64>,
+    /// The driver refused RTX Video in this run: what mpv logged.
+    vsr_error: Option<String>,
+    /// What "auto" resolved to last time (used until the next file's size is known).
+    auto_last: String,
+}
+
+/// "auto" preset: gentle on SD (strong restore over-processes it), lighter as the source gets larger.
+/// Scale factor for RTX Video: up to a 1080 px high picture, between 1x and 3x.
+fn vsr_scale_for(height: i64) -> f64 {
+    if height <= 0 {
+        return 2.0;
+    }
+    ((1080.0 / height as f64).clamp(1.0, 3.0) * 100.0).round() / 100.0
+}
+
+fn auto_preset(height: i64) -> &'static str {
+    if height <= 576 {
+        // keeps painted backgrounds in wide shots; Soft flattens them
+        "detail"
+    } else if height <= 900 {
+        "balanced"
+    } else {
+        "fast"
+    }
+}
+
+fn norm_path(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_string()
+}
+
+/// A path inside the app folder is stored relative to it, so the folder can be moved.
+fn to_portable(base: &Path, p: &str) -> String {
+    let (b, q) = (norm_path(&base.to_string_lossy()), norm_path(p));
+    let (bl, ql) = (b.to_lowercase(), q.to_lowercase());
+    if ql == bl {
+        ".".into()
+    } else if !bl.is_empty() && ql.starts_with(&(bl + "\\")) && q.is_char_boundary(b.len() + 1) {
+        q[b.len() + 1..].to_string()
+    } else {
+        p.to_string()
+    }
+}
+
+fn from_portable(base: &Path, p: &str) -> String {
+    if p.is_empty() || Path::new(p).is_absolute() {
+        p.to_string()
+    } else if p == "." {
+        base.to_string_lossy().into_owned()
+    } else {
+        base.join(p).to_string_lossy().into_owned()
+    }
+}
+
+fn first_existing(cands: &[PathBuf]) -> Option<PathBuf> {
+    cands.iter().find(|p| p.exists()).cloned()
+}
+
+fn is_video(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXT.iter().any(|v| v.eq_ignore_ascii_case(e)))
+}
+
+fn collect_videos(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth < 4 {
+                collect_videos(&p, depth + 1, out);
+            }
+        } else if is_video(&p) {
+            out.push(p);
+        }
+    }
+}
+
+struct Shared {
+    requests: Arc<Mutex<Vec<String>>>,
+    video_hwnd: Arc<AtomicIsize>,
+    fullscreen: Arc<AtomicBool>,
+}
+
+pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
+    let _ = std::fs::create_dir_all(&paths.data_dir);
+    let file = paths.data_dir.join("settings.json");
+    let from_file = file.exists() || backup_of(&file).exists();
+    let mut settings: Settings = read_json(&file);
+    settings.fold_new_sections(from_file);
+    if !settings.remember_speed {
+        settings.speed = 1.0;
+    }
+    settings.download_dir = if settings.download_dir.is_empty() {
+        paths.default_download_dir.to_string_lossy().into_owned()
+    } else {
+        from_portable(&paths.resource_dir, &settings.download_dir)
+    };
+    let view = Arc::new(Mutex::new(View::default()));
+    let (tx, rx) = unbounded_channel();
+    let shared = Shared {
+        requests: Default::default(),
+        video_hwnd: Default::default(),
+        fullscreen: Default::default(),
+    };
+    let backend = Backend {
+        view: view.clone(),
+        settings: settings.clone(),
+        video_hwnd: shared.video_hwnd.clone(),
+        fullscreen: shared.fullscreen.clone(),
+        requests: shared.requests.clone(),
+        tx: tx.clone(),
+    };
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async move {
+            if let (Some(dir), true) = (std::env::var_os("TQP_SELFTEST"), std::env::var_os("TQP_TEST_BG").is_some()) {
+                tokio::spawn(selftest(PathBuf::from(dir), paths.data_dir.clone(), tx.clone(), view.clone()));
+            }
+            tokio::spawn(instance_task(instance_pipe(&paths.resource_dir), tx.clone(), shared.requests.clone()));
+            match Core::new(ctx, paths, settings, tx, view.clone(), shared).await {
+                Ok(core) => core.run(rx).await,
+                Err(e) => view.lock().unwrap().message = format!("The torrent engine did not start: {e:#}. Close other copies of the app, then start it again."),
+            }
+        });
+    });
+    backend
+}
+
+/// Self-test (TQP_SELFTEST=<folder>, only together with TQP_TEST_BG): drives the backend the way the
+/// window and the on-video controls do, and writes one PASS or FAIL line per case to data/selftest.txt.
+/// The folder holds `local/` (video files), `SelfTest.torrent`, and the torrent's data is expected
+/// in the download folder already, so no network is needed.
+async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: Arc<Mutex<View>>) {
+    let out = data.join("selftest.txt");
+    let mut lines: Vec<String> = Vec::new();
+    let mut failed = 0;
+    let cmd = |c: Cmd| {
+        let _ = tx.send(Msg::Cmd(c));
+    };
+    let remote = |args: &[&str]| {
+        let _ = tx.send(Msg::Remote(args.iter().map(|a| a.to_string()).collect()));
+    };
+    let snap = || view.lock().unwrap().clone();
+    // waits until `ok` holds for the published view, at most `secs`
+    async fn until(view: &Arc<Mutex<View>>, secs: u64, ok: impl Fn(&View) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if ok(&view.lock().unwrap()) {
+                return true;
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    let state = || -> Value { std::fs::read(data.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
+    macro_rules! case {
+        ($name:expr, $ok:expr) => {{
+            let ok: bool = $ok;
+            if !ok {
+                failed += 1;
+            }
+            lines.push(format!("{} {}", if ok { "PASS" } else { "FAIL" }, $name));
+            let _ = std::fs::write(&out, lines.join("\n") + "\n");
+        }};
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = snap().settings;
+    let mut s = before.clone();
+    s.ask_files = false;
+    s.autoplay = true;
+    s.autodelete = true;
+    s.keep_seed = 0;
+    s.shader = "off".into();
+    s.after_queue = "close the app".into();
+    s.prefetch = 1;
+    s.min_free_gb = 0.0;
+    s.next_card_secs = 10;
+    s.per_show = true;
+    cmd(Cmd::Settings(s.clone()));
+
+    // ---- local files
+    cmd(Cmd::Open { paths: vec![dir.join("local")], play: false });
+    let local = |v: &View| v.episodes.iter().filter(|e| e.local && e.path.contains("selftest")).map(|e| e.id).collect::<Vec<_>>();
+    case!("local folder: files join the playlist", until(&view, 10, |v| local(v).len() >= 2).await);
+    let ids = local(&snap());
+    let Some(&first) = ids.first() else {
+        lines.push("FAIL self-test stopped: no local files".to_string());
+        let _ = std::fs::write(&out, lines.join("\n") + "\n");
+        return;
+    };
+    cmd(Cmd::Unwatch(first));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cmd(Cmd::Play(Some(first)));
+    case!("local file: playback starts", until(&view, 25, |v| v.playing == Some(first) && v.started && v.duration > 0.0).await);
+    cmd(Cmd::Seek(8.0));
+    case!("go to time: position follows", until(&view, 6, |v| v.pos >= 8.0 && v.pos < 14.0).await);
+    remote(&["bookmark-add"]);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    case!("bookmark: stored in state.json", state()["bookmarks"].as_object().is_some_and(|m| m.values().any(|l| l.as_array().is_some_and(|l| !l.is_empty()))));
+    remote(&["preset", "fsr"]);
+    case!("preset from the menu: FSR is set", until(&view, 5, |v| v.applied_shader == "fsr" && v.settings.shader == "fsr").await);
+    remote(&["preset", "detail"]);
+    case!("preset from the menu: Detail is set", until(&view, 5, |v| v.applied_shader == "detail").await);
+    remote(&["preset", "off"]);
+    let b0 = snap().settings.brightness;
+    remote(&["colour", "brightness", "1"]);
+    case!("colour key: brightness changes by 1", until(&view, 4, |v| v.settings.brightness == b0 + 1).await);
+    remote(&["colour", "reset"]);
+    case!("colour reset: back to 0", until(&view, 4, |v| v.settings.brightness == 0 && v.settings.contrast == 0).await);
+    cmd(Cmd::Key("SPACE".into()));
+    case!("space: pauses", until(&view, 4, |v| v.paused).await);
+    cmd(Cmd::Key("SPACE".into()));
+    case!("space: plays again", until(&view, 4, |v| !v.paused).await);
+    remote(&["window-size", "1"]);
+    remote(&["hwdec", "no"]);
+    case!("hardware decoding from the menu: saved", until(&view, 4, |v| v.settings.hwdec == "no").await);
+    remote(&["hwdec", &before.hwdec]);
+    cmd(Cmd::Seek(9.0));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    cmd(Cmd::Stop);
+    case!("stop: nothing plays", until(&view, 8, |v| v.playing.is_none()).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    case!("stop: position is kept for next time", snap().episodes.iter().any(|e| e.id == first && e.resume > 5.0));
+
+    // ---- torrent whose data is already in the download folder
+    cmd(Cmd::Add(dir.join("SelfTest.torrent").to_string_lossy().into_owned()));
+    let src = |v: &View| v.sources.iter().find(|s| !s.local && s.name == "SelfTest").map(|s| s.id);
+    case!("torrent: added and its files are checked", until(&view, 40, |v| src(v).is_some_and(|id| v.episodes.iter().filter(|e| e.id.0 == id).count() >= 3)).await);
+    if let Some(sid) = src(&snap()) {
+        let eps = |v: &View| v.episodes.iter().filter(|e| e.id.0 == sid).map(|e| e.id).collect::<Vec<_>>();
+        let t = eps(&snap());
+        for id in &t {
+            cmd(Cmd::Unwatch(*id));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        case!("torrent: first episode is complete on disk", until(&view, 40, |v| v.episodes.iter().any(|e| e.id == t[0] && e.progress >= 0.999)).await);
+        // intro 2 s to 6 s is skipped when playback enters it
+        let skips = SkipCfg { intro_on: true, intro: Some((2.0, 6.0)), ..Default::default() };
+        cmd(Cmd::SetSkips(sid, skips));
+        cmd(Cmd::Play(Some(t[0])));
+        case!("torrent: episode 1 streams and starts", until(&view, 30, |v| v.playing == Some(t[0]) && v.started).await);
+        let started = Instant::now();
+        let jumped = until(&view, 5, |v| v.pos >= 6.0).await;
+        case!("skip intro: playback jumps past the intro", jumped && started.elapsed() < Duration::from_secs(5));
+        remote(&["skip-undo"]);
+        case!("undo skip: back before the intro end", until(&view, 4, |v| v.pos < 6.0).await);
+        let dur = snap().duration;
+        cmd(Cmd::Seek((dur - 9.0).max(0.0)));
+        case!("next card: shows the name of episode 2 before the end", until(&view, 5, |v| v.next_title.contains("02")).await);
+        remote(&["next-now"]);
+        case!("autoplay: episode 2 starts after episode 1 ends", until(&view, 25, |v| v.playing == Some(t[1]) && v.started).await);
+        case!("watched: episode 1 is marked", snap().episodes.iter().any(|e| e.id == t[0] && e.state == EpState::Watched));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let file1 = snap().episodes.iter().find(|e| e.id == t[0]).map(|e| PathBuf::from(&e.path));
+        case!(
+            "delete after watching: episode 1 no longer takes its full size on disk",
+            file1.as_ref().is_some_and(|p| !p.exists() || std::fs::metadata(p).is_ok_and(|m| allocated(p) < m.len()))
+        );
+        // per-show profile: the torrent gets its own preset, the local files keep theirs
+        remote(&["preset", "nis"]);
+        let _ = until(&view, 5, |v| v.settings.shader == "nis").await;
+        // storage guard: a limit above the free space stops downloads, limit 0 lets them go on
+        let mut g = snap().settings;
+        g.min_free_gb = 1_000_000.0;
+        cmd(Cmd::Settings(g.clone()));
+        case!("free-space limit: downloads stop and the reason is shown", until(&view, 5, |v| v.guard.contains("limit is")).await);
+        g.min_free_gb = 0.0;
+        // from here on watched episodes stay on disk: "previous" needs the data, and the test has no peers
+        g.autodelete = false;
+        cmd(Cmd::Settings(g));
+        case!("free-space limit off: the note goes away", until(&view, 5, |v| v.guard.is_empty()).await);
+        remote(&["next"]);
+        case!("next from the controls: episode 3 starts", until(&view, 25, |v| v.playing == Some(t[2]) && v.started).await);
+        remote(&["prev"]);
+        case!("previous: goes back one episode", until(&view, 40, |v| v.playing == Some(t[1]) && v.started).await);
+        remote(&["next"]);
+        let _ = until(&view, 25, |v| v.playing == Some(t[2]) && v.started).await;
+        let _ = std::fs::remove_file(data.join("after-queue.txt"));
+        let dur = snap().duration;
+        cmd(Cmd::Seek((dur - 3.0).max(0.0)));
+        case!("last episode ends: nothing plays", until(&view, 20, |v| v.playing.is_none()).await);
+        let end = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < end && !data.join("after-queue.txt").exists() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        case!("end of playlist: the countdown runs out and asks to close the app", std::fs::read_to_string(data.join("after-queue.txt")).is_ok_and(|t| t == "close the app"));
+        cmd(Cmd::Play(Some(first)));
+        case!("per-show style: local files get their own preset back", until(&view, 25, |v| v.playing == Some(first) && v.started && v.settings.shader == "off").await);
+        cmd(Cmd::Stop);
+        let _ = until(&view, 8, |v| v.playing.is_none()).await;
+        case!("per-show style: stored for both shows", state()["profiles"].as_object().is_some_and(|m| m.len() >= 2 && m.values().any(|p| p["shader"] == "nis")));
+        cmd(Cmd::RemoveSource(sid));
+        case!("remove torrent: it leaves the list", until(&view, 15, |v| src(v).is_none()).await);
+    }
+    cmd(Cmd::Settings(before));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    lines.push(format!("DONE {} cases, {} failed", lines.len(), failed));
+    let _ = std::fs::write(&out, lines.join("\n") + "\n");
+}
+
+/// Listens for a second copy of the app: it sends one path or link per line, then exits.
+async fn instance_task(name: String, tx: UnboundedSender<Msg>, requests: Arc<Mutex<Vec<String>>>) {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let mut first = true;
+    loop {
+        let Ok(server) = ServerOptions::new().first_pipe_instance(first).create(&name) else {
+            // another copy in this folder owns the pipe
+            return;
+        };
+        first = false;
+        if server.connect().await.is_err() {
+            continue;
+        }
+        let mut text = String::new();
+        let mut reader = BufReader::new(server);
+        let _ = tokio::time::timeout(Duration::from_secs(5), reader.read_to_string(&mut text)).await;
+        let (mut files, mut links) = (Vec::new(), Vec::new());
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let p = PathBuf::from(line);
+            if p.is_absolute() && p.exists() {
+                files.push(p);
+            } else if line.starts_with("magnet:") || line.starts_with("http") {
+                links.push(line.to_string());
+            }
+        }
+        if !files.is_empty() {
+            let _ = tx.send(Msg::Cmd(Cmd::Open { paths: files, play: true }));
+        }
+        if !links.is_empty() {
+            let _ = tx.send(Msg::Cmd(Cmd::Add(links.join("\n"))));
+        }
+        requests.lock().unwrap().push("focus".to_string());
+    }
+}
+
+/// DHT state lives in the app's data folder and the DHT port of the last run is
+/// reused. When that port is taken (another program, or a second copy of this
+/// app), start again on a free port without the stored state.
+///
+/// With upload on, a TCP port is opened for incoming peers and forwarded on the router by UPnP
+/// where the router allows it; without it only peers this computer connects to can be served.
+async fn new_session(dl: &Path, data: &Path, upload: bool, proxy: Option<u16>) -> anyhow::Result<Arc<Session>> {
+    // several networks: every outgoing peer connection goes through the proxy inside this app
+    let connect = || proxy.map(|p| librqbit::ConnectionOptions { proxy_url: Some(format!("socks5://127.0.0.1:{p}")), ..Default::default() });
+    use librqbit::dht::DhtPersistenceConfig;
+    use librqbit::{DhtSessionConfig, ListenerOptions};
+    let listen = |port: u16| ListenerOptions {
+        listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+        enable_upnp_port_forwarding: true,
+        ..Default::default()
+    };
+    if upload {
+        // a fixed port first (router forwards stay valid between runs), then any free one
+        for port in [LISTEN_PORT, 0] {
+            let o = SessionOptions {
+                dht: Some(DhtSessionConfig {
+                    bootstrap_addrs: None,
+                    port: None,
+                    persistence: Some(DhtPersistenceConfig { dump_interval: None, config_filename: Some(data.join("dht.json")) }),
+                }),
+                listen: Some(listen(port)),
+                connect: connect(),
+                ..Default::default()
+            };
+            if let Ok(s) = Session::new_with_opts(dl.to_path_buf(), o).await {
+                return Ok(s);
+            }
+        }
+    }
+    let opts = |persist: bool| SessionOptions {
+        disable_upload: !upload,
+        dht: Some(DhtSessionConfig {
+            bootstrap_addrs: None,
+            port: None,
+            persistence: persist
+                .then(|| DhtPersistenceConfig { dump_interval: None, config_filename: Some(data.join("dht.json")) }),
+        }),
+        connect: connect(),
+        ..Default::default()
+    };
+    match Session::new_with_opts(dl.to_path_buf(), opts(true)).await {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(Session::new_with_opts(dl.to_path_buf(), opts(false)).await?),
+    }
+}
+
+impl Core {
+    async fn new(
+        ctx: egui::Context,
+        paths: Paths,
+        settings: Settings,
+        tx: UnboundedSender<Msg>,
+        view: Arc<Mutex<View>>,
+        shared: Shared,
+    ) -> anyhow::Result<Self> {
+        let dl = PathBuf::from(&settings.download_dir);
+        std::fs::create_dir_all(&dl)?;
+        let proxy = if settings.multi_net { net::start().await.ok() } else { None };
+        let session = new_session(&dl, &paths.data_dir, settings.upload, proxy.as_ref().map(|p| p.port)).await?;
+        let registry: Registry = Default::default();
+        let port = stream::serve(registry.clone()).await?;
+
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mut mpv_cands = vec![
+            paths.resource_dir.join("mpv").join("mpv.exe"),
+            cwd.join("dist").join("mpv").join("mpv.exe"),
+        ];
+        if let Some(p) = std::env::var_os("MPV_PATH") {
+            mpv_cands.insert(0, p.into());
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            mpv_cands.extend(std::env::split_paths(&path).map(|d| d.join("mpv.exe")));
+        }
+        let mpv_path = first_existing(&mpv_cands);
+        let shader_dir = first_existing(&[paths.resource_dir.join("shaders"), cwd.join("dist").join("shaders")])
+            .unwrap_or_else(|| paths.resource_dir.join("shaders"));
+
+        let saved: Saved = read_json(&paths.data_dir.join("state.json"));
+        let settings_on_start = settings.on_start.clone();
+        let mut core = Self {
+            paths,
+            settings,
+            session,
+            registry,
+            port,
+            tx,
+            view,
+            ctx,
+            sources: Vec::new(),
+            next_id: 1,
+            watched: saved.watched.into_iter().collect(),
+            resume: saved.resume,
+            mpv_path,
+            shader_dir,
+            playing: None,
+            playing_key: String::new(),
+            mpv_gen: 0,
+            ipc: None,
+            pb: Playback::default(),
+            stop_chain: false,
+            guard: false,
+            net: proxy,
+            net_list: Vec::new(),
+            net_counters: HashMap::new(),
+            net_prev: HashMap::new(),
+            net_rate: HashMap::new(),
+            net_day: saved.net_day,
+            net_used: saved.net_used,
+            disk: HashMap::new(),
+            profiles: saved.profiles,
+            profile_default: saved.profile_default,
+            profile_src: None,
+            filler: None,
+            next_card: 0,
+            next_title: String::new(),
+            message: String::new(),
+            video_hwnd: shared.video_hwnd,
+            fullscreen: shared.fullscreen,
+            paused_eps: saved.paused_eps.into_iter().collect(),
+            pinned: saved.pinned,
+            force_finish: false,
+            pending_play: None,
+            autoplay_test: std::env::var_os("TQP_AUTOPLAY").is_some(),
+            adapters: Vec::new(),
+            settings_seq: 0,
+            volume_set: std::cell::Cell::new(Instant::now() - Duration::from_secs(5)),
+            test_bg: std::env::var_os("TQP_TEST_BG").is_some(),
+            resume_key: saved.last.clone().filter(|_| settings_on_start != "do nothing"),
+            last: saved.last,
+            local_skips: saved.local_skips,
+            recent: saved.recent,
+            bookmarks: saved.bookmarks,
+            skip_run: SkipRun::default(),
+            chapters: None,
+            started_at: Instant::now(),
+            ticks: 0,
+            start_paused: false,
+            expect_aid: Default::default(),
+            expect_sid: Default::default(),
+            requests: shared.requests,
+            after_exit: None,
+            fs_changed: Instant::now(),
+            fs_count: (0, 0),
+            redraw_pending: Default::default(),
+            applied_shader: Default::default(),
+            drop_watch: Default::default(),
+            drop_note: String::new(),
+            vsr_scale: Default::default(),
+            vsr_error: None,
+            auto_last: "balanced".into(),
+        };
+        if std::env::var_os("TQP_MPV_LOG").is_none() {
+            // old builds wrote a verbose mpv log here on every episode
+            let _ = std::fs::remove_file(core.paths.data_dir.join("mpv.log"));
+        }
+        core.apply_limits();
+        core.adapters = core.mpv_path.as_deref().map(list_adapters).unwrap_or_default();
+        // putting the saved playlist back is not "opening" something
+        let recent = core.recent.clone();
+        for s in saved.sources {
+            let dir = from_portable(&core.paths.resource_dir, &s.dir);
+            let before = core.sources.len();
+            core.add_source(s.input, Some(dir), s.skip, s.paused, s.included, false);
+            if core.sources.len() > before {
+                core.sources[before].skips = s.skips;
+            }
+        }
+        if !saved.local.is_empty() {
+            core.add_local(saved.local.iter().map(PathBuf::from).collect(), false);
+        }
+        core.recent = recent;
+        Ok(core)
+    }
+
+    async fn run(mut self, mut rx: UnboundedReceiver<Msg>) {
+        let mut iv = tokio::time::interval(Duration::from_secs(1));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = iv.tick() => self.tick().await,
+                m = rx.recv() => match m {
+                    None => break,
+                    Some(m) => if self.handle(m).await { break },
+                },
+            }
+        }
+    }
+
+    fn persist(&self) {
+        let saved = Saved {
+            sources: self
+                .sources
+                .iter()
+                .filter(|s| !s.fresh && !s.local)
+                .map(|s| SavedSource {
+                    input: s.input.clone(),
+                    dir: to_portable(&self.paths.resource_dir, &s.dir),
+                    skip: s.skip.clone(),
+                    skips: s.skips.clone(),
+                    paused: s.paused,
+                    included: s.included.as_ref().map(|set| {
+                        let mut v: Vec<usize> = set.iter().copied().collect();
+                        v.sort_unstable();
+                        v
+                    }),
+                })
+                .collect(),
+            watched: self.watched.iter().cloned().collect(),
+            resume: self.resume.clone(),
+            paused_eps: self.paused_eps.iter().cloned().collect(),
+            pinned: self.pinned.clone(),
+            last: self.last.clone(),
+            recent: self.recent.clone(),
+            bookmarks: self.bookmarks.clone(),
+            profiles: self.profiles.clone(),
+            profile_default: self.profile_default.clone(),
+            net_day: self.net_day.clone(),
+            net_used: self.net_used.clone(),
+            local_skips: self.sources.iter().find(|s| s.local).map(|s| s.skips.clone()).unwrap_or_else(|| self.local_skips.clone()),
+            local: self
+                .sources
+                .iter()
+                .filter(|s| s.local)
+                .flat_map(|s| s.all.iter().map(|f| f.rel.to_string_lossy().into_owned()))
+                .collect(),
+        };
+        let d = &self.paths.data_dir;
+        if let Ok(b) = serde_json::to_vec_pretty(&saved) {
+            let _ = write_atomic(&d.join("state.json"), &b);
+        }
+        let mut settings = self.settings.clone();
+        settings.download_dir = to_portable(&self.paths.resource_dir, &settings.download_dir);
+        if let Ok(b) = serde_json::to_vec_pretty(&settings) {
+            let _ = write_atomic(&d.join("settings.json"), &b);
+        }
+    }
+
+    // ---------- sources ----------
+
+    fn add_source(&mut self, input: String, dir: Option<String>, skip: String, paused: bool, included: Option<Vec<usize>>, ask: bool) {
+        let mut input = input.trim().to_string();
+        if input.len() == 40 && input.chars().all(|c| c.is_ascii_hexdigit()) {
+            input = format!("magnet:?xt=urn:btih:{input}");
+        }
+        if input.is_empty() || self.sources.iter().any(|s| s.input == input) {
+            return;
+        }
+        self.remember(&input, "", false);
+        let dir = dir.unwrap_or_else(|| self.settings.download_dir.clone());
+        let _ = std::fs::create_dir_all(&dir);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sources.push(Source {
+            id,
+            input: input.clone(),
+            dir: dir.clone(),
+            handle: None,
+            hash: String::new(),
+            name: "Fetching metadata...".into(),
+            error: None,
+            files: Vec::new(),
+            applied: None,
+            skip_set: parse_skip(&skip),
+            skip,
+            skips: SkipCfg::default(),
+            paused,
+            all: Vec::new(),
+            included: included.map(|v| v.into_iter().collect()),
+            fresh: ask,
+            choosing: ask,
+            piece_len: 0,
+            local: false,
+            stale: false,
+            webseed: input.contains("&ws=") || input.contains("?ws="),
+            added: std::time::Instant::now(),
+        });
+        self.spawn_add(id, input, dir, paused);
+        self.persist();
+    }
+
+    /// Videos from disk join the "Local files" list. Folders are searched for videos; .torrent files are added as torrents.
+    /// Keeps the list of things opened lately. `front` moves an entry that is already listed to the top.
+    fn remember(&mut self, input: &str, name: &str, front: bool) {
+        match self.recent.iter().position(|r| r.0 == input) {
+            Some(i) => {
+                if !name.is_empty() {
+                    self.recent[i].1 = name.to_string();
+                }
+                if front {
+                    let r = self.recent.remove(i);
+                    self.recent.insert(0, r);
+                }
+            }
+            None => {
+                self.recent.insert(0, (input.to_string(), name.to_string()));
+                self.recent.truncate(12);
+            }
+        }
+    }
+
+    /// Adds again the most recent entry that is not in the playlist.
+    fn reopen_last(&mut self) {
+        let listed = |input: &str| {
+            self.sources.iter().any(|s| s.input == input || (s.local && s.files.iter().any(|f| f.rel.starts_with(input))))
+        };
+        match self.recent.iter().find(|r| !listed(&r.0)).cloned() {
+            Some((input, _)) => {
+                let _ = self.tx.send(Msg::Cmd(Cmd::Add(input)));
+            }
+            None => self.mpv_send(json!(["show-text", "Everything opened lately is already in the playlist", 3000])),
+        }
+    }
+
+    fn add_local(&mut self, paths: Vec<PathBuf>, play: bool) {
+        let mut vids: Vec<PathBuf> = Vec::new();
+        for p in &paths {
+            if p.is_dir() || is_video(p) {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.remember(&norm_path(&p.to_string_lossy()), &name, true);
+            }
+        }
+        for p in paths {
+            if p.is_dir() {
+                collect_videos(&p, 0, &mut vids);
+            } else if is_video(&p) {
+                vids.push(p);
+            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+                self.add_source(p.to_string_lossy().into_owned(), None, String::new(), false, None, self.settings.ask_files);
+            }
+        }
+        if vids.is_empty() {
+            return;
+        }
+        if !self.sources.iter().any(|s| s.local) {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.sources.push(Source {
+                id,
+                input: "local:".into(),
+                dir: String::new(),
+                handle: None,
+                hash: "local".into(),
+                name: "Local files".into(),
+                error: None,
+                files: Vec::new(),
+                applied: None,
+                skip: String::new(),
+                skip_set: HashSet::new(),
+                skips: self.local_skips.clone(),
+                paused: false,
+                all: Vec::new(),
+                included: None,
+                fresh: false,
+                choosing: false,
+                piece_len: 0,
+                local: true,
+                stale: false,
+                webseed: false,
+                added: std::time::Instant::now(),
+            });
+        }
+        let Some(s) = self.sources.iter_mut().find(|s| s.local) else { return };
+        let mut next = s.all.iter().map(|f| f.file_id + 1).max().unwrap_or(0);
+        let mut first: Option<PathBuf> = None;
+        // one spelling per file, so the same video is never listed twice
+        let mut vids: Vec<PathBuf> = vids.iter().map(|p| PathBuf::from(p.to_string_lossy().replace('/', "\\"))).collect();
+        vids.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+        vids.dedup();
+        for p in vids {
+            if first.is_none() {
+                first = Some(p.clone());
+            }
+            let text = p.to_string_lossy().to_lowercase();
+            if s.all.iter().any(|f| f.rel.to_string_lossy().to_lowercase() == text) {
+                continue;
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            s.all.push(EpFile {
+                file_id: next,
+                video: true,
+                number: episode_number(&name),
+                name,
+                offset: 0,
+                len: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                rel: p,
+            });
+            next += 1;
+        }
+        s.all.sort_by(|a, b| natural_cmp(&a.rel.to_string_lossy(), &b.rel.to_string_lossy()));
+        s.files = s.all.clone();
+        let target = first.and_then(|p| s.files.iter().find(|f| f.rel == p).map(|f| ((s.id, f.file_id), s.key(f))));
+        if let Some((id, key)) = target.filter(|_| play && self.playing.is_none()) {
+            self.watched.remove(&key);
+            self.persist();
+            self.play(Some(id));
+        } else {
+            self.persist();
+        }
+    }
+
+    /// Starting an episode by hand: every earlier episode of the same torrent or list counts as
+    /// watched (its data goes with the usual clean-up; local files are never deleted).
+    fn mark_earlier(&mut self, id: EpId) {
+        let Some(s) = self.sources.iter().find(|s| s.id == id.0) else { return };
+        let ids: Vec<usize> = s.files.iter().map(|f| f.file_id).collect();
+        let keys: Vec<String> = s.files.iter().filter(|f| earlier(&ids, id.1).contains(&f.file_id)).map(|f| s.key(f)).collect();
+        if keys.iter().all(|k| self.watched.contains(k)) {
+            return;
+        }
+        for k in &keys {
+            self.set_watched(k);
+        }
+        self.persist();
+    }
+
+    fn is_local(&self, src: usize) -> bool {
+        self.sources.iter().any(|s| s.id == src && s.local)
+    }
+
+    /// Every episode that can play, in playlist order (watched ones included).
+    fn order(&self) -> Vec<EpId> {
+        self.sources
+            .iter()
+            .filter(|s| !s.fresh)
+            .flat_map(|s| s.files.iter().filter(|f| !s.skipped(f)).map(|f| (s.id, f.file_id)))
+            .collect()
+    }
+
+    fn prev(&mut self) {
+        let order = self.order();
+        let Some(i) = self.playing.and_then(|p| order.iter().position(|e| *e == p)) else { return };
+        if i > 0 {
+            self.after_exit = Some(order[i - 1]);
+            self.stop_chain = true;
+            self.mpv_send(json!(["quit"]));
+        }
+    }
+
+    fn spawn_add(&self, id: usize, input: String, dir: String, paused: bool) {
+        let session = self.session.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let opts = AddTorrentOptions {
+                paused,
+                only_files: Some(Vec::new()), // nothing downloads until the window selects it
+                overwrite: true,
+                output_folder: Some(dir),
+                ..Default::default()
+            };
+            let add = if Path::new(&input).is_file() {
+                AddTorrent::from_local_filename(&input)
+            } else {
+                Ok(AddTorrent::from_url(input.as_str()))
+            };
+            let res = match add {
+                Ok(add) => session
+                    .add_torrent(add, Some(opts))
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(|r| r.into_handle().ok_or_else(|| "torrent not added".to_string())),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Added { src: id, res });
+        });
+    }
+
+    /// Drops the torrent from the session (files stay) and adds it again, so
+    /// librqbit re-checks the data on disk. Needed after a watched (emptied)
+    /// episode is put back in the queue.
+    async fn reload_source(&mut self, id: usize) {
+        let Some(s) = self.sources.iter_mut().find(|s| s.id == id) else { return };
+        let Some(h) = s.handle.take() else { return };
+        s.applied = None;
+        let (input, dir, paused) = (s.input.clone(), s.dir.clone(), s.paused);
+        self.registry.lock().unwrap().remove(&id);
+        let _ = self.session.delete(TorrentIdOrHash::Id(h.id()), false).await;
+        drop(h);
+        self.spawn_add(id, input, dir, paused);
+    }
+
+    /// (bytes on disk, length) of one file.
+    fn file_have(&self, id: EpId) -> (u64, u64) {
+        let Some(s) = self.sources.iter().find(|s| s.id == id.0) else { return (0, 0) };
+        let len = s.files.iter().find(|f| f.file_id == id.1).map(|f| f.len).unwrap_or(0);
+        let have = s
+            .handle
+            .as_ref()
+            .and_then(|h| h.stats().file_progress.get(id.1).copied())
+            .unwrap_or(0);
+        (have, len)
+    }
+
+    /// While the playing episode is still downloading and not comfortably ahead
+    /// of the play position, later episodes wait so they do not take its bandwidth.
+    fn hold_prefetch(&self) -> bool {
+        let Some(p) = self.playing else { return false };
+        if self.is_local(p.0) {
+            return false;
+        }
+        let (have, len) = self.file_have(p);
+        if len == 0 || have >= len {
+            return false;
+        }
+        let have_frac = have as f64 / len as f64;
+        let ahead = (self.pb.cache_time - self.pb.pos).max(0.0);
+        !(have_frac >= self.pb.percent / 100.0 + 0.10 && ahead >= 60.0)
+    }
+
+    fn apply_limits(&self) {
+        use std::num::NonZeroU32;
+        let bps = |kbps: u32| NonZeroU32::new(if kbps == 0 { 0 } else { kbps.saturating_mul(1024).max(MIN_LIMIT_BPS) });
+        self.session.ratelimits.set_download_bps(bps(self.settings.down_limit_kbps));
+        // upload switched off while running: the lowest limit librqbit can hold (off fully from the next start)
+        let up = if self.settings.upload { bps(self.settings.up_limit_kbps) } else { NonZeroU32::new(MIN_LIMIT_BPS) };
+        self.session.ratelimits.set_upload_bps(up);
+    }
+
+    async fn pause_source(&mut self, id: usize, pause: bool) {
+        let guard = self.guard;
+        let Some(s) = self.sources.iter_mut().find(|s| s.id == id) else { return };
+        s.paused = pause;
+        if let Some(h) = s.handle.clone() {
+            // errors here only mean "already in that state"
+            let _ = if pause || guard { self.session.pause(&h).await } else { self.session.unpause(&h).await };
+        }
+    }
+
+    /// Several networks, once a second: rates and daily use per adapter, and which adapters the
+    /// proxy may use now. The adapter list is read again every 5 s, so a hotspot that connects
+    /// or a cable that is pulled shows up without a restart.
+    fn net_tick(&mut self) {
+        if self.ticks % 5 == 1 || self.net_list.is_empty() {
+            self.net_list = net::adapters();
+        }
+        let Some(proxy) = &self.net else { return };
+        let today = local_date();
+        if self.net_day != today {
+            self.net_day = today;
+            self.net_used.clear();
+        }
+        let mut links = Vec::new();
+        let mut strict = false;
+        for a in &self.net_list {
+            let c = self.net_counters.entry(a.name.clone()).or_default().clone();
+            let now = (c.down.load(AtomicOrdering::Relaxed), c.up.load(AtomicOrdering::Relaxed));
+            let prev = self.net_prev.insert(a.name.clone(), now).unwrap_or(now);
+            let (d, u) = (now.0.saturating_sub(prev.0), now.1.saturating_sub(prev.1));
+            let rate = self.net_rate.entry(a.name.clone()).or_default();
+            *rate = (rate.0 * 0.7 + d as f64 * 0.3, rate.1 * 0.7 + u as f64 * 0.3);
+            *self.net_used.entry(a.name.clone()).or_default() += d + u;
+            let choice = self.settings.net_adapters.iter().find(|n| n.name == a.name);
+            let ticked = choice.is_some_and(|n| n.use_it);
+            strict |= ticked;
+            let capped = choice.is_some_and(|n| net::cap_reached(n.metered, n.cap_gb, self.net_used[&a.name]));
+            let usable = ticked && a.up && !capped;
+            c.stop.store(!usable, AtomicOrdering::Relaxed);
+            if let (true, Some(ip)) = (usable, a.ip) {
+                links.push(net::Link { ip, rate: rate.0, c });
+            }
+        }
+        proxy.shared.strict.store(strict, AtomicOrdering::Relaxed);
+        *proxy.shared.links.lock().unwrap() = links;
+        if self.ticks % 60 == 0 {
+            self.persist();
+        }
+    }
+
+    fn net_view(&self) -> Vec<NetView> {
+        self.net_list
+            .iter()
+            .map(|a| {
+                let choice = self.settings.net_adapters.iter().find(|n| n.name == a.name);
+                let used = self.net_used.get(&a.name).copied().unwrap_or(0);
+                let rate = self.net_rate.get(&a.name).copied().unwrap_or_default();
+                let note = if !choice.is_some_and(|n| n.use_it) {
+                    ""
+                } else if !a.up {
+                    "The link is down. This adapter is not used."
+                } else if choice.is_some_and(|n| net::cap_reached(n.metered, n.cap_gb, used)) {
+                    "The allowance for today is used up. This adapter is not used until tomorrow."
+                } else if !a.gateway {
+                    "This adapter has no gateway. It may not reach the internet."
+                } else {
+                    ""
+                };
+                NetView {
+                    name: a.name.clone(),
+                    kind: a.kind.to_string(),
+                    ip: a.ip.map(|i| i.to_string()).unwrap_or_default(),
+                    up: a.up,
+                    gateway: a.gateway,
+                    down_bps: rate.0,
+                    up_bps: rate.1,
+                    used,
+                    conns: self.net_counters.get(&a.name).map(|c| c.active.load(AtomicOrdering::Relaxed)).unwrap_or(0),
+                    note: note.to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        fs4::available_space(&self.settings.download_dir).or_else(|_| fs4::available_space(&self.paths.data_dir)).ok()
+    }
+
+    /// Stops every torrent while the download drive has less free space than the limit, and
+    /// starts them again once there is room (the user's own pauses stay as they are).
+    async fn storage_guard(&mut self) {
+        let low = guard_state(self.guard, self.free_bytes(), self.settings.min_free_gb);
+        if low == self.guard && !(low && self.ticks % 10 == 0) {
+            return;
+        }
+        self.guard = low;
+        let handles: Vec<Handle> = self.sources.iter().filter(|s| !s.paused).filter_map(|s| s.handle.clone()).collect();
+        for h in handles {
+            let _ = if low { self.session.pause(&h).await } else { self.session.unpause(&h).await };
+        }
+    }
+
+    fn guard_text(&self) -> String {
+        if !self.guard {
+            return String::new();
+        }
+        let free = self.free_bytes().unwrap_or(0) as f64 / 1e9;
+        format!(
+            "Downloads are stopped. The download drive has {free:.1} GB free and the limit is {} GB. Free some space, or lower the limit in Options, Downloads.",
+            self.settings.min_free_gb
+        )
+    }
+
+    fn profile_key(&self, src: usize) -> Option<String> {
+        self.sources.iter().find(|s| s.id == src).map(|s| if s.hash.is_empty() { s.input.clone() } else { s.hash.clone() })
+    }
+
+    /// Keeps the profile of the show that plays equal to the settings.
+    fn remember_profile(&mut self) {
+        if !self.settings.per_show {
+            return;
+        }
+        if let Some(k) = &self.profile_src {
+            let now = Profile::of(&self.settings);
+            if self.profiles.get(k) != Some(&now) {
+                self.profiles.insert(k.clone(), now);
+                self.persist();
+            }
+        }
+    }
+
+    /// Another show starts: its own style comes back (or the one set for all shows).
+    fn switch_profile(&mut self, src: usize) {
+        if !self.settings.per_show {
+            return;
+        }
+        let Some(k) = self.profile_key(src) else { return };
+        if self.profile_src.as_deref() == Some(k.as_str()) {
+            return;
+        }
+        self.remember_profile();
+        if let Some(p) = self.profiles.get(&k).or(self.profile_default.as_ref()).cloned() {
+            p.apply(&mut self.settings);
+            self.settings_seq += 1;
+        }
+        self.profile_src = Some(k);
+    }
+
+    /// "Next: ..." on the video shortly before the episode ends, with Play now and Cancel.
+    fn next_card_check(&mut self) {
+        let n = self.settings.next_card_secs as f64;
+        if self.next_card != 0 || n <= 0.0 || !self.settings.autoplay || self.stop_chain || self.pb.dur <= n * 2.0 {
+            return;
+        }
+        let Some(was) = self.playing else { return };
+        // the episode ends where an outro that runs to the end begins
+        let end = self.skip_ranges_now().iter().filter(|r| r.end).map(|r| r.from).fold(self.pb.dur, f64::min);
+        if self.pb.pos < end - n || self.pb.pos >= end {
+            return;
+        }
+        let pending: HashSet<EpId> = self.pending().into_iter().map(|e| e.0).collect();
+        let Some(next) = next_after(&self.order(), &pending, Some(was)) else { return };
+        let title = self
+            .sources
+            .iter()
+            .find(|s| s.id == next.0)
+            .and_then(|s| s.files.iter().find(|f| f.file_id == next.1))
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
+        self.next_card = 1;
+        self.next_title = title.clone();
+        let menu = json!({ "type": "tqp-next", "title": format!("Next: {title}"), "items": [
+            { "title": "Play now", "icon": "skip_next", "value": "script-message tqp next-now" },
+            { "title": "Cancel", "hint": "this one plays to its end, then playback stops", "value": "script-message tqp next-cancel" },
+        ] });
+        self.mpv_send(json!(["script-message-to", "uosc", "open-menu", menu.to_string()]));
+    }
+
+    fn filler_fetch(&mut self, src: usize, show: String) {
+        let url = filler_url(&self.settings.filler_url, &show);
+        let mut res = FillerResult { src, url: url.clone(), busy: true, ..Default::default() };
+        if !url.starts_with("https://") || show.trim().is_empty() {
+            res.busy = false;
+            res.text = "Nothing was fetched. Enter a show name, and an address that starts with https://.".into();
+            self.filler = Some(res);
+            return;
+        }
+        self.filler = Some(res.clone());
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let got = async {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .user_agent(concat!("TorrentQueuePlayer/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let r = client.get(&url).send().await.map_err(|e| format!("{e}"))?;
+                if !r.status().is_success() {
+                    return Err(format!("the site answered {}", r.status().as_u16()));
+                }
+                let body = r.bytes().await.map_err(|e| e.to_string())?;
+                if body.len() > 4_000_000 {
+                    return Err("the page is larger than 4 MB".to_string());
+                }
+                parse_filler(&String::from_utf8_lossy(&body)).ok_or_else(|| "the page has no filler list".to_string())
+            }
+            .await;
+            res.busy = false;
+            match got {
+                Ok(list) => {
+                    res.ok = true;
+                    res.text = list;
+                }
+                Err(e) => res.text = format!("No filler list was found: {e}. Check the show name, or type the episode numbers by hand."),
+            }
+            let _ = tx.send(Msg::Filler(res));
+        });
+    }
+
+    /// Frees the disk space of one torrent file. A torrent piece can span two files: the bytes
+    /// at the start and end that share a piece with a neighbouring file which is still wanted
+    /// stay on disk, or that neighbour would fail its check and need the piece again.
+    /// Returns true when data was removed.
+    fn free(&self, id: EpId) -> bool {
+        let Some(s) = self.sources.iter().find(|s| s.id == id.0 && !s.local) else { return false };
+        let Some(f) = s.all.iter().find(|f| f.file_id == id.1) else { return false };
+        let wanted = |g: &EpFile| {
+            let key = s.key(g);
+            g.len > 0 && s.is_included(g) && (!g.video || !(s.skipped(g) || self.watched.contains(&key) && !self.kept(s).contains(&g.file_id)))
+        };
+        let before = s.all.iter().filter(|g| g.offset < f.offset && g.len > 0).max_by_key(|g| g.offset);
+        let after = s.all.iter().filter(|g| g.offset > f.offset && g.len > 0).min_by_key(|g| g.offset);
+        let (head, tail) = edges(f.offset, f.len, s.piece_len);
+        let head = if before.is_some_and(wanted) { head } else { 0 };
+        let tail = if after.is_some_and(wanted) { tail } else { 0 };
+        let path = Path::new(&s.dir).join(&f.rel);
+        let Ok(meta) = std::fs::metadata(&path) else { return false };
+        // already freed: nothing but the kept edges takes space
+        if meta.len() == 0 || (head + tail < f.len && allocated(&path) <= head + tail + 128 * 1024) {
+            return false;
+        }
+        if self.test_bg {
+            use std::io::Write;
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(self.paths.data_dir.join("free.log")) {
+                let _ = writeln!(log, "{} offset={} len={} piece={} keep head={head} tail={tail}", f.name, f.offset, f.len, s.piece_len);
+            }
+        }
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) else { return false };
+        if head == 0 && tail == 0 {
+            return file.set_len(0).is_ok();
+        }
+        if head + tail >= f.len {
+            return false; // smaller than the pieces it shares: nothing to free
+        }
+        let used = allocated(&path);
+        let to = (f.len - tail).min(meta.len());
+        if to <= head {
+            return false;
+        }
+        if !punch(&file, head, to) {
+            let err = std::io::Error::last_os_error();
+            // no sparse files on this drive: the start can stay, a kept end means waiting
+            let cut = tail == 0 && file.set_len(head).is_ok();
+            if self.test_bg {
+                use std::io::Write;
+                if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(self.paths.data_dir.join("free.log")) {
+                    let _ = writeln!(log, "punch failed: {err}; cut to head: {cut}");
+                }
+            }
+            return cut;
+        }
+        used > head + tail + 256 * 1024
+    }
+
+    fn key_of(&self, id: EpId) -> Option<String> {
+        let s = self.sources.iter().find(|s| s.id == id.0)?;
+        s.files.iter().find(|f| f.file_id == id.1).map(|f| s.key(f))
+    }
+
+    /// Puts a watched episode back. Returns false when it was not watched.
+    async fn unwatch(&mut self, id: EpId) -> bool {
+        let Some(key) = self.key_of(id) else { return false };
+        if self.is_local(id.0) {
+            // nothing to download again: it can play right away
+            if self.playing != Some(id) && self.watched.remove(&key) {
+                self.persist();
+            }
+            return false;
+        }
+        if self.playing.is_some_and(|p| p.0 == id.0) || !self.watched.remove(&key) {
+            return false;
+        }
+        self.persist();
+        self.reload_source(id.0).await;
+        true
+    }
+
+    async fn on_added(&mut self, src: usize, res: Result<Handle, String>) {
+        if let (Ok(h), Some(s)) = (&res, self.sources.iter().find(|s| s.id == src)) {
+            if let Some(name) = h.name() {
+                let input = s.input.clone();
+                if let Some(r) = self.recent.iter_mut().find(|r| r.0 == input) {
+                    r.1 = name;
+                }
+            }
+        }
+        let Some(s) = self.sources.iter_mut().find(|s| s.id == src) else {
+            // removed while metadata was resolving
+            if let Ok(h) = res {
+                let _ = self.session.delete(TorrentIdOrHash::Id(h.id()), true).await;
+            }
+            return;
+        };
+        match res {
+            Err(e) => {
+                s.error = Some(e);
+                s.name = "Error".into();
+            }
+            Ok(h) => {
+                s.hash = h.info_hash().as_string();
+                s.name = h.name().unwrap_or_else(|| s.hash.clone());
+                let mut files = h
+                    .with_metadata(|m| {
+                        m.file_infos
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| !f.attrs.padding)
+                            .map(|(i, f)| EpFile {
+                                file_id: i,
+                                video: f
+                                    .relative_filename
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| VIDEO_EXT.iter().any(|v| v.eq_ignore_ascii_case(e))),
+                                name: f
+                                    .relative_filename
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                rel: f.relative_filename.clone(),
+                                len: f.len,
+                                number: None,
+                                offset: f.offset_in_torrent,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                for f in &mut files {
+                    f.number = episode_number(&f.name);
+                }
+                files.sort_by(|a, b| natural_cmp(&a.rel.to_string_lossy(), &b.rel.to_string_lossy()));
+                if !files.iter().any(|f| f.video) {
+                    s.error = Some("This torrent has no video files. Remove it and add another one.".into());
+                }
+                s.webseed |= h.with_metadata(|m| m.torrent_bytes.windows(10).any(|w| w == b"8:url-list")).unwrap_or(false);
+                s.piece_len = h.with_metadata(|m| m.lengths().default_piece_length() as u64).unwrap_or(0);
+                s.all = files;
+                s.select();
+                self.registry.lock().unwrap().insert(s.id, h.clone());
+                s.handle = Some(h);
+            }
+        }
+        if self.pending_play.is_some_and(|p| p.0 == src) {
+            let id = self.pending_play.take();
+            self.play(id);
+        } else if self.autoplay_test {
+            self.autoplay_test = false;
+            self.play(None);
+        }
+        self.tick().await;
+    }
+
+    /// Applies the file chooser's result: only these files download and queue up.
+    async fn confirm_source(&mut self, id: usize, files: Vec<usize>) {
+        let playing = self.playing;
+        let Some(s) = self.sources.iter_mut().find(|s| s.id == id) else { return };
+        if s.handle.is_none() {
+            return;
+        }
+        let mut set: HashSet<usize> = files.into_iter().filter(|i| s.all.iter().any(|f| f.file_id == *i)).collect();
+        let busy = playing.is_some_and(|p| p.0 == id);
+        if let Some(p) = playing.filter(|p| p.0 == id) {
+            set.insert(p.1); // the episode on screen stays
+        }
+        // data of files that are no longer wanted
+        let dropped: Vec<EpId> = if s.fresh || busy {
+            Vec::new()
+        } else {
+            s.all
+                .iter()
+                .filter(|f| s.is_included(f) && !set.contains(&f.file_id))
+                .filter(|f| std::fs::metadata(Path::new(&s.dir).join(&f.rel)).map(|m| m.len() > 0).unwrap_or(false))
+                .map(|f| (s.id, f.file_id))
+                .collect()
+        };
+        s.included = Some(set);
+        s.fresh = false;
+        s.choosing = false;
+        s.select();
+        self.persist();
+        if !dropped.is_empty() {
+            self.tick().await; // deselects them
+            for id in dropped {
+                self.free(id);
+            }
+            self.reload_source(id).await; // librqbit re-checks what is left
+        }
+    }
+
+    async fn remove_source(&mut self, id: usize, wipe: bool) {
+        let Some(i) = self.sources.iter().position(|s| s.id == id) else { return };
+        if self.playing.is_some_and(|p| p.0 == id) {
+            self.stop_chain = true;
+            self.mpv_send(json!(["quit"]));
+        }
+        let s = self.sources.remove(i);
+        self.registry.lock().unwrap().remove(&id);
+        if let Some(h) = &s.handle {
+            if let Err(e) = self.session.delete(TorrentIdOrHash::Id(h.id()), wipe).await {
+                self.message = format!("The torrent could not be removed: {e:#}. Try again.");
+            }
+            if wipe && !s.local {
+                for f in &s.all {
+                    let _ = std::fs::remove_file(Path::new(&s.dir).join(&f.rel));
+                }
+            }
+        }
+        if !s.hash.is_empty() {
+            let prefix = format!("{}|", s.hash);
+            self.watched.retain(|k| !k.starts_with(&prefix));
+            self.resume.retain(|k, _| !k.starts_with(&prefix));
+        }
+        self.persist();
+    }
+
+    /// Unwatched episodes in play order: (id, key, source index, file index).
+    fn pending(&self) -> Vec<(EpId, String, usize, usize)> {
+        let mut out = Vec::new();
+        for (si, s) in self.sources.iter().enumerate() {
+            if (s.handle.is_none() && !s.local) || s.fresh {
+                continue;
+            }
+            for (fi, f) in s.files.iter().enumerate() {
+                let key = s.key(f);
+                if !self.watched.contains(&key) && !s.skipped(f) {
+                    out.push(((s.id, f.file_id), key, si, fi));
+                }
+            }
+        }
+        out
+    }
+
+    fn mark_watched(&mut self, key: &str) {
+        self.set_watched(key);
+        self.persist();
+    }
+
+    fn set_watched(&mut self, key: &str) {
+        self.watched.insert(key.to_string());
+        self.resume.remove(key);
+        self.paused_eps.remove(key);
+        self.pinned.retain(|k| k != key);
+    }
+
+    /// One action on many playlist rows: one save, one refresh.
+    async fn bulk(&mut self, op: BulkOp, ids: Vec<EpId>) {
+        let playing = self.playing;
+        let destructive = matches!(op, BulkOp::Remove | BulkOp::Skip | BulkOp::DeleteData | BulkOp::Pause);
+        let ids: Vec<EpId> = ids.into_iter().filter(|id| !(destructive && Some(*id) == playing)).collect();
+        let keyed: Vec<(EpId, String)> = ids.iter().filter_map(|id| self.key_of(*id).map(|k| (*id, k))).collect();
+        // files to empty, and the torrents they belong to
+        let mut empty: Vec<EpId> = Vec::new();
+        let mut touched: Vec<usize> = Vec::new();
+        let mut gone: Vec<usize> = Vec::new();
+        match op {
+            BulkOp::Skip => {
+                for (_, key) in &keyed {
+                    self.set_watched(key);
+                }
+            }
+            BulkOp::DownloadNow => {
+                for (_, key) in &keyed {
+                    self.paused_eps.remove(key);
+                    if !self.pinned.contains(key) {
+                        self.pinned.push(key.clone());
+                    }
+                }
+            }
+            BulkOp::Pause => {
+                for (_, key) in &keyed {
+                    self.pinned.retain(|k| k != key);
+                    self.paused_eps.insert(key.clone());
+                }
+            }
+            BulkOp::Resume => {
+                for (_, key) in &keyed {
+                    self.paused_eps.remove(key);
+                }
+            }
+            BulkOp::DeleteData | BulkOp::Remove => {
+                for (id, key) in &keyed {
+                    self.pinned.retain(|k| k != key);
+                    self.resume.remove(key);
+                    if op == BulkOp::DeleteData {
+                        self.paused_eps.insert(key.clone());
+                    } else {
+                        self.paused_eps.remove(key);
+                    }
+                    if !touched.contains(&id.0) {
+                        touched.push(id.0);
+                    }
+                }
+                for s in self.sources.iter_mut().filter(|s| touched.contains(&s.id)) {
+                    let mine: HashSet<usize> = keyed.iter().filter(|(id, _)| id.0 == s.id).map(|(id, _)| id.1).collect();
+                    if s.local {
+                        // local videos: "remove" only takes them off the list, the files stay
+                        if op == BulkOp::Remove {
+                            s.all.retain(|f| !mine.contains(&f.file_id));
+                            s.files = s.all.clone();
+                            if s.all.is_empty() {
+                                gone.push(s.id);
+                            }
+                        }
+                        continue;
+                    }
+                    empty.extend(mine.iter().map(|i| (s.id, *i)));
+                    if op == BulkOp::Remove {
+                        let mut set: HashSet<usize> =
+                            s.all.iter().filter(|f| s.is_included(f)).map(|f| f.file_id).filter(|i| !mine.contains(i)).collect();
+                        if !s.all.iter().any(|f| f.video && set.contains(&f.file_id)) {
+                            set.clear();
+                            gone.push(s.id);
+                        }
+                        s.included = Some(set);
+                        s.select();
+                    }
+                }
+            }
+        }
+        self.persist();
+        if !touched.is_empty() {
+            self.tick().await; // deselects the files before their data goes
+            for id in &empty {
+                self.free(*id);
+            }
+            for id in touched {
+                if gone.contains(&id) {
+                    self.remove_source(id, true).await;
+                } else if self.playing.is_some_and(|p| p.0 == id) {
+                    if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
+                        s.stale = true;
+                    }
+                } else {
+                    self.reload_source(id).await; // librqbit re-checks what is left
+                }
+            }
+        }
+        self.tick().await;
+    }
+
+    fn tracks(&self, audio: bool) -> Vec<&Track> {
+        self.pb.tracks.iter().filter(|t| t.audio == audio).collect()
+    }
+
+    /// Selects the saved choice (or, with `by_lang`, the preferred language) among this file's tracks.
+    fn choose_track(&self, audio: bool, by_lang: bool) {
+        let (pick, lang, prop, expect) = if audio {
+            (&self.settings.audio_pick, &self.settings.audio_lang, "aid", &self.expect_aid)
+        } else {
+            (&self.settings.sub_pick, &self.settings.sub_lang, "sid", &self.expect_sid)
+        };
+        let tracks = self.tracks(audio);
+        let current = tracks.iter().find(|t| t.selected).map(|t| t.id).unwrap_or(0);
+        let target = match pick {
+            Some(p) => resolve_pick(&tracks, p),
+            None if by_lang => resolve_lang(&tracks, &lang_codes(lang)),
+            None => None,
+        };
+        match target {
+            Some(id) if id != current => {
+                self.mpv_send(json!(["set_property", prop, id]));
+                expect.set(id);
+            }
+            _ => expect.set(current),
+        }
+    }
+
+    /// mpv reports the selected audio or subtitle track. A change the app did not make is the
+    /// user's choice: it is kept for the following videos.
+    fn track_changed(&mut self, audio: bool, v: &Value) {
+        let id = match v {
+            Value::Bool(false) => 0,
+            _ => match v.as_i64() {
+                Some(id) => id,
+                None => return,
+            },
+        };
+        let expect = if audio { &self.expect_aid } else { &self.expect_sid };
+        let settled = self.pb.tracks_at.is_some_and(|t| t.elapsed() > Duration::from_millis(1500));
+        if !settled || expect.get() == id {
+            // mpv's own selection at file start, or the app's
+            expect.set(id);
+            return;
+        }
+        expect.set(id);
+        let tracks = self.tracks(audio);
+        let pick = tracks.iter().position(|t| t.id == id).map(|i| TrackPick {
+            lang: tracks[i].lang.clone(),
+            title: tracks[i].title.clone(),
+            ordinal: i,
+        });
+        match (audio, pick) {
+            (true, Some(p)) => self.settings.audio_pick = Some(p),
+            (false, Some(p)) => {
+                self.settings.sub_pick = Some(p);
+                if !self.settings.sub_visible {
+                    self.settings.sub_visible = true;
+                    self.mpv_send(json!(["set_property", "sub-visibility", true]));
+                }
+            }
+            // subtitles switched off: stays off for the following videos
+            (false, None) if id == 0 => self.settings.sub_visible = false,
+            _ => return,
+        }
+        self.settings_seq += 1;
+        self.persist();
+        self.ctx.request_repaint();
+    }
+
+    /// Empty when "RTX Video" can run; else the reason, as shown in the options panel.
+    fn rtx_note(&self) -> String {
+        if let Some(e) = &self.vsr_error {
+            return format!("The NVIDIA driver refused RTX Video ({e}). Update the driver, or choose another preset.");
+        }
+        match self.adapter() {
+            Some(a) if a.to_uppercase().contains("RTX") => String::new(),
+            Some(a) => format!("RTX Video needs an NVIDIA RTX graphics adapter. The video renders on: {a}."),
+            None => "RTX Video needs an NVIDIA RTX graphics adapter. Choose it under Playback, Graphics adapter.".to_string(),
+        }
+    }
+
+    fn resolved(&self, preset: &str) -> String {
+        if preset == "custom" {
+            self.settings.stack.clone().normalised(self.rtx_note().is_empty()).key()
+        } else if preset == "rtx" && !self.rtx_note().is_empty() {
+            "off".to_string()
+        } else if preset != "auto" {
+            preset.to_string()
+        } else if self.playing.is_some() && self.pb.height > 0 {
+            auto_preset(self.pb.height).to_string()
+        } else {
+            self.auto_last.clone()
+        }
+    }
+
+    fn set_shaders(&self, preset: &str) {
+        // mpv can exit when the RTX Video filter is added or removed in a run that also used shaders:
+        // for a change to or from RTX Video the episode opens again at the same position
+        let now = self.applied_shader.borrow().clone();
+        if self.playing.is_some() && now != preset && is_rtx(&now) != is_rtx(preset) {
+            let _ = self.tx.send(Msg::Preset(preset.to_string()));
+            return;
+        }
+        let list = self.shader_arg(preset);
+        if list.is_empty() {
+            self.mpv_send(json!(["change-list", "glsl-shaders", "clr", ""]));
+        } else {
+            self.mpv_send(json!(["change-list", "glsl-shaders", "set", list]));
+        }
+        if self.playing.is_some() && now != preset {
+            self.drop_watch.set(Some((Instant::now(), self.pb.drops)));
+        }
+        // RTX Video is a video filter on Direct3D 11 frames, not a shader
+        if is_rtx(preset) {
+            let scale = vsr_scale_for(self.pb.height);
+            if self.vsr_scale.get() != scale {
+                if self.settings.hwdec == "nvdec" {
+                    // nvdec frames cannot enter the filter without a copy through memory
+                    self.mpv_send(json!(["set_property", "hwdec", "d3d11va"]));
+                }
+                self.mpv_send(json!(["vf", "add", format!("@tqpvsr:d3d11vpp=scaling-mode=nvidia:scale={scale}")]));
+                self.vsr_scale.set(scale);
+            }
+        } else if self.vsr_scale.get() != 0.0 {
+            self.mpv_send(json!(["vf", "remove", "@tqpvsr"]));
+            if self.settings.hwdec == "nvdec" {
+                self.mpv_send(json!(["set_property", "hwdec", "nvdec"]));
+            }
+            self.vsr_scale.set(0.0);
+        }
+        *self.applied_shader.borrow_mut() = preset.to_string();
+    }
+
+    /// mpv keeps showing the old picture while paused: after a change, draw the frame again.
+    fn request_redraw(&self) {
+        if self.playing.is_none() || !self.pb.paused || self.redraw_pending.replace(true) {
+            return;
+        }
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx.send(Msg::Redraw);
+        });
+    }
+
+    /// Watched files of a torrent that stay on disk for now so they can be uploaded: the last
+    /// few watched ones in playlist order.
+    fn kept(&self, s: &Source) -> HashSet<usize> {
+        let keep = if self.settings.upload { self.settings.keep_seed } else { 0 };
+        let watched: Vec<usize> = s.files.iter().filter(|f| self.watched.contains(&s.key(f))).map(|f| f.file_id).collect();
+        watched[kept_from(watched.len(), keep)..].iter().copied().collect()
+    }
+
+    /// Frees disk space of watched files. librqbit keeps file handles open, so
+    /// truncate to zero instead of deleting; the empty stub goes with the torrent.
+    fn sweep(&mut self) {
+        if !self.settings.autodelete {
+            return;
+        }
+        let mut emptied: Vec<usize> = Vec::new();
+        for s in self.sources.iter().filter(|s| !s.local && s.handle.is_some()) {
+            let kept = self.kept(s);
+            for f in &s.files {
+                let watched = self.watched.contains(&s.key(f));
+                if (!watched && !s.skipped(f)) || (watched && kept.contains(&f.file_id)) {
+                    continue;
+                }
+                if self.free((s.id, f.file_id)) {
+                    emptied.push(s.id);
+                }
+            }
+        }
+        // librqbit still lists the emptied pieces as available: it re-checks once nothing plays
+        for s in self.sources.iter_mut().filter(|s| emptied.contains(&s.id)) {
+            s.stale = true;
+        }
+    }
+
+    async fn tick(&mut self) {
+        if self.test_bg {
+            self.test_commands();
+        }
+        self.ticks += 1;
+        // the episode from last time comes back once its torrent has loaded and the window exists
+        if let Some(key) = self.resume_key.clone() {
+            let found = self
+                .sources
+                .iter()
+                .filter(|s| s.handle.is_some() || s.local)
+                .find_map(|s| s.files.iter().find(|f| s.key(f) == key).map(|f| (s.id, f.file_id)));
+            if self.playing.is_some() || self.started_at.elapsed() > Duration::from_secs(90) {
+                self.resume_key = None;
+            } else if let Some(id) = found.filter(|_| self.video_hwnd.load(AtomicOrdering::Relaxed) != 0) {
+                self.resume_key = None;
+                if !self.watched.contains(&key) {
+                    self.start_paused = self.settings.on_start != "continue playing";
+                    self.play(Some(id));
+                }
+            }
+        }
+        // position saved every 5 s, so a crash or power cut loses little
+        if self.ticks % 5 == 0 && self.playing.is_some() && self.pb.pos > 5.0 && self.pb.percent < self.settings.watched_percent {
+            self.resume.insert(self.playing_key.clone(), self.pb.pos);
+            self.persist();
+        }
+        if self.playing.is_none() {
+            let stale: Vec<usize> = self.sources.iter().filter(|s| s.stale && s.handle.is_some()).map(|s| s.id).collect();
+            for id in stale {
+                if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
+                    s.stale = false;
+                }
+                self.reload_source(id).await;
+            }
+        }
+        if self.settings.show_fps {
+            self.fps_overlay(true);
+        }
+        self.remember_profile();
+        self.drop_check();
+        self.storage_guard().await;
+        self.net_tick();
+        if self.ticks % 10 == 1 {
+            self.disk = self
+                .sources
+                .iter()
+                .filter(|s| !s.local)
+                .map(|s| (s.id, s.all.iter().map(|f| allocated(&Path::new(&s.dir).join(&f.rel))).sum()))
+                .collect();
+        }
+        let pending = self.pending();
+        let start = self.playing.and_then(|p| pending.iter().position(|e| e.0 == p)).unwrap_or(0);
+        let mut window: HashSet<EpId> = HashSet::new();
+        if let Some(p) = self.playing {
+            window.insert(p);
+        }
+        if !self.hold_prefetch() {
+            let mut n = 0;
+            for e in pending.iter().skip(start) {
+                if n > self.settings.prefetch {
+                    break;
+                }
+                if self.paused_eps.contains(&e.1) && Some(e.0) != self.playing {
+                    continue;
+                }
+                window.insert(e.0);
+                n += 1;
+            }
+            for e in &pending {
+                if self.pinned.contains(&e.1) && !self.paused_eps.contains(&e.1) {
+                    window.insert(e.0);
+                }
+            }
+        }
+
+        // apply download window
+        for i in 0..self.sources.len() {
+            let s = &self.sources[i];
+            let Some(h) = s.handle.clone() else { continue };
+            let want: HashSet<usize> = window.iter().filter(|e| e.0 == s.id).map(|e| e.1).chain(s.extras()).collect();
+            if s.applied.as_ref() != Some(&want) {
+                match self.session.update_only_files(&h, &want).await {
+                    Ok(()) => self.sources[i].applied = Some(want),
+                    Err(e) => {
+                        // still hash-checking existing data: retried on the next tick
+                        let e = format!("{e:#}");
+                        if !e.contains("initializing") {
+                            self.message = format!("The file selection could not be applied: {e}. Open Files and try again.");
+                        }
+                    }
+                }
+            }
+        }
+
+        self.sweep();
+
+        // torrents with nothing left to watch: drop them and all their data
+        if self.settings.autodelete {
+            let done: Vec<usize> = self
+                .sources
+                .iter()
+                .filter(|s| s.handle.is_some() && !s.files.is_empty() && !s.fresh)
+                .filter(|s| s.files.iter().all(|f| self.watched.contains(&s.key(f)) || s.skipped(f)))
+                .filter(|s| s.files.iter().any(|f| self.watched.contains(&s.key(f))))
+                .filter(|s| self.playing.is_none_or(|p| p.0 != s.id))
+                .map(|s| s.id)
+                .collect();
+            for id in done {
+                self.remove_source(id, true).await;
+            }
+        }
+
+        self.publish(&window);
+    }
+
+    fn publish(&self, window: &HashSet<EpId>) {
+        let mut v = View {
+            gpus: self.adapters.clone(),
+            video_size: self.pb.size.split_once('x').map(|(w, h)| (w.parse().unwrap_or(0), h.parse().unwrap_or(0))).unwrap_or((0, 0)),
+            rtx_note: self.rtx_note(),
+            gpu_active: self.adapter().cloned().unwrap_or_else(|| "system default".into()),
+            settings: self.settings.clone(),
+            settings_seq: self.settings_seq,
+            shader_note: self.shader_note(),
+            drop_note: self.drop_note.clone(),
+            perf: self.perf(),
+            mpv_found: self.mpv_path.is_some(),
+            shaders_found: self.shader_dir.join("Anime4K_Clamp_Highlights.glsl").exists(),
+            free: fs4::available_space(&self.settings.download_dir)
+                .or_else(|_| fs4::available_space(&self.paths.data_dir))
+                .ok(),
+            playing: self.playing,
+            paused: self.pb.paused,
+            duration: self.pb.dur,
+            guard: self.guard_text(),
+            disk_used: self.disk.values().sum(),
+            filler: self.filler.clone(),
+            nets: self.net_view(),
+            net_on: self.net.is_some(),
+            next_title: if self.next_card == 1 { self.next_title.clone() } else { String::new() },
+            pos: self.pb.pos,
+            applied_shader: self.applied_shader.borrow().clone(),
+            started: self.pb.dur > 0.0,
+            buffering: self.pb.buffering,
+            buffer_percent: self.pb.buffer_percent,
+            all_paused: !self.sources.is_empty() && self.sources.iter().all(|s| s.paused),
+            listen_port: self.session.announce_port(),
+            recent: self.recent.clone(),
+            message: self.message.clone(),
+            ..Default::default()
+        };
+        for s in &self.sources {
+            if s.choosing {
+                v.choosing.push(ChooseView {
+                    id: s.id,
+                    name: s.name.clone(),
+                    ready: s.handle.is_some(),
+                    fresh: s.fresh,
+                    error: s.error.clone(),
+                    files: s
+                        .all
+                        .iter()
+                        .map(|f| ChooseFile {
+                            file_id: f.file_id,
+                            name: f.rel.to_string_lossy().replace('\\', "/"),
+                            size: f.len,
+                            number: f.number,
+                            video: f.video,
+                            checked: s.is_included(f),
+                        })
+                        .collect(),
+                });
+            }
+            if s.fresh {
+                continue;
+            }
+            let stats = s.handle.as_ref().map(|h| h.stats());
+            let mut peers = 0;
+            if let Some(live) = stats.as_ref().and_then(|st| st.live.as_ref()) {
+                v.down_bps += live.download_speed.mbps * 1024.0 * 1024.0;
+                v.up_bps += live.upload_speed.mbps * 1024.0 * 1024.0;
+                peers = live.snapshot.peer_stats.live as usize;
+            }
+            v.peers += peers;
+            let mut remaining = 0;
+            let mut skipped = 0;
+            let kept = self.kept(s);
+            let mut src_have = 0u64;
+            let uploaded = stats.as_ref().map(|st| st.uploaded_bytes).unwrap_or(0);
+            let up_bps = stats.as_ref().and_then(|st| st.live.as_ref()).map(|l| l.upload_speed.mbps * 1024.0 * 1024.0).unwrap_or(0.0);
+            v.uploaded += uploaded;
+            for f in &s.files {
+                let key = s.key(f);
+                let id = (s.id, f.file_id);
+                let have = if s.local { f.len } else { stats.as_ref().and_then(|st| st.file_progress.get(f.file_id)).copied().unwrap_or(0) };
+                let mut progress = if f.len > 0 { (have as f64 / f.len as f64) as f32 } else { 0.0 };
+                let selected = window.contains(&id);
+                let gone = self.watched.contains(&key) && !kept.contains(&f.file_id) || s.skipped(f);
+                let on_disk = if !s.local && gone { 0 } else { have.min(f.len) };
+                src_have += if s.local { 0 } else { on_disk };
+                if !s.local {
+                    v.on_disk += on_disk;
+                }
+                if self.playing == Some(id) {
+                    v.playing_progress = progress;
+                }
+                let state = if self.watched.contains(&key) {
+                    progress = 0.0;
+                    EpState::Watched
+                } else if s.skipped(f) {
+                    skipped += 1;
+                    progress = 0.0;
+                    EpState::Skipped
+                } else {
+                    remaining += 1;
+                    if self.playing == Some(id) {
+                        if progress >= 1.0 { EpState::Playing } else { EpState::Streaming }
+                    } else if progress >= 1.0 {
+                        EpState::Ready
+                    } else if self.paused_eps.contains(&key) {
+                        EpState::Paused
+                    } else if false {
+                        EpState::Ready
+                    } else if selected {
+                        EpState::Downloading
+                    } else {
+                        EpState::Queued
+                    }
+                };
+                v.episodes.push(EpView {
+                    id,
+                    state,
+                    number: f.number,
+                    name: f.name.clone(),
+                    size: f.len,
+                    downloaded: on_disk,
+                    path: Path::new(&s.dir).join(&f.rel).to_string_lossy().into_owned(),
+                    progress,
+                    resume: self.resume.get(&key).copied().unwrap_or(0.0),
+                    local: s.local,
+                });
+            }
+            v.sources.push(SrcView {
+                id: s.id,
+                name: s.name.clone(),
+                error: s.error.clone().or_else(|| stats.as_ref().and_then(|st| st.error.clone())).or_else(|| {
+                    let stalled = s.webseed && peers == 0 && remaining > 0 && s.added.elapsed() > Duration::from_secs(45);
+                    let incomplete = stats.as_ref().is_some_and(|st| !st.finished);
+                    (stalled && incomplete && !s.paused).then(|| "No peers. This torrent depends on web seeds, which the app does not support. Add a torrent that has seeders.".to_string())
+                }),
+                peers,
+                ready: s.handle.is_some() || s.local,
+                local: s.local,
+                uploaded,
+                up_bps,
+                have: src_have,
+                disk: self.disk.get(&s.id).copied().unwrap_or(0),
+                down_bps: stats.as_ref().and_then(|st| st.live.as_ref()).map(|l| l.download_speed.mbps * 1024.0 * 1024.0).unwrap_or(0.0),
+                dir: s.dir.clone(),
+                remaining,
+                skip: s.skip.clone(),
+                skips: s.skips.clone(),
+                skipped,
+                paused: s.paused,
+                progress: stats
+                    .as_ref()
+                    .filter(|st| st.total_bytes > 0)
+                    .map(|st| (st.progress_bytes as f64 / st.total_bytes as f64) as f32)
+                    .unwrap_or(0.0),
+                input: s.input.clone(),
+            });
+        }
+        *self.view.lock().unwrap() = v;
+        self.ctx.request_repaint();
+    }
+
+    // ---------- mpv ----------
+
+    fn shader_arg(&self, preset: &str) -> String {
+        let stack = Stack::from_key(preset);
+        let names: Vec<&str> = match &stack {
+            Some(st) => st.files(),
+            None => shader_files(preset).to_vec(),
+        };
+        names
+            .iter()
+            .filter_map(|n| {
+                if let (Some(st), "adaptive-sharpen") = (&stack, *n) {
+                    if let Some(p) = self.sharpen_file(st.strength) {
+                        return Some(p);
+                    }
+                }
+                let p = self.shader_dir.join(format!("{n}.glsl"));
+                p.exists().then_some(p)
+            })
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// The adaptive sharpener with another strength: a copy of the bundled shader with its one
+    /// strength value changed, kept in the data folder. None at the bundled strength.
+    fn sharpen_file(&self, strength: f64) -> Option<PathBuf> {
+        const LINE: &str = "#define curve_height    0.5";
+        if (strength - 0.5).abs() < 0.005 {
+            return None;
+        }
+        let out = self.paths.data_dir.join(format!("adaptive-sharpen-{strength:.2}.glsl"));
+        if !out.exists() {
+            let src = std::fs::read_to_string(self.shader_dir.join("adaptive-sharpen.glsl")).ok()?;
+            if !src.contains(LINE) {
+                return None;
+            }
+            // one copy at a time
+            if let Ok(dir) = std::fs::read_dir(&self.paths.data_dir) {
+                for f in dir.flatten() {
+                    let name = f.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("adaptive-sharpen-") && name.ends_with(".glsl") {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                }
+            }
+            std::fs::write(&out, src.replace(LINE, &format!("#define curve_height    {strength:.2}"))).ok()?;
+        }
+        Some(out)
+    }
+
+    /// 10 s after a preset change: says so when more than 1% of the frames were dropped.
+    fn drop_check(&mut self) {
+        let Some((at, before)) = self.drop_watch.get() else { return };
+        if self.playing.is_none() || self.pb.paused {
+            self.drop_watch.set(None);
+            return;
+        }
+        if at.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.drop_watch.set(None);
+        let fps = if self.pb.source_fps > 0.0 { self.pb.source_fps } else { 24.0 };
+        let frames = (fps * at.elapsed().as_secs_f64()).round();
+        let dropped = (self.pb.drops - before).max(0) as f64;
+        if dropped > frames * 0.01 {
+            self.drop_note = format!("This combination drops frames on this GPU: {dropped:.0} of about {frames:.0} in the last 10 s. Choose a lighter one.");
+            self.mpv_send(json!(["show-text", "This combination drops frames on this GPU", 5000]));
+        } else {
+            self.drop_note.clear();
+        }
+    }
+
+    fn shader_note(&self) -> String {
+        if self.settings.shader != "auto" {
+            return String::new();
+        }
+        let r = self.resolved("auto");
+        let name = r[..1].to_uppercase() + &r[1..];
+        if self.playing.is_some() && self.pb.height > 0 {
+            format!("Auto: {name} for {}p source", self.pb.height)
+        } else {
+            format!("Auto: picks by source size when an episode starts (last: {name})")
+        }
+    }
+
+    fn mpv_send(&self, command: Value) {
+        if let Some(tx) = &self.ipc {
+            let _ = tx.send(json!({ "command": command }).to_string() + "\n");
+        }
+    }
+
+    fn play(&mut self, id: Option<EpId>) {
+        let Some(mpv) = self.mpv_path.clone() else {
+            self.message = "mpv not found".into();
+            return;
+        };
+        if self.playing.is_some() {
+            return;
+        }
+        let pending = self.pending();
+        let Some((ep, key, _, _)) = (match id {
+            Some(id) => pending.iter().find(|e| e.0 == id),
+            None => pending.first(),
+        }) else {
+            return;
+        };
+        let (ep, key) = (*ep, key.clone());
+        self.switch_profile(ep.0);
+        let title = self
+            .sources
+            .iter()
+            .find(|s| s.id == ep.0)
+            .and_then(|s| s.files.iter().find(|f| f.file_id == ep.1))
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
+
+        self.mpv_gen += 1;
+        let generation = self.mpv_gen;
+        let pipe = format!(r"\\.\pipe\tqp-{}-{}", std::process::id(), generation);
+        let s = &self.settings;
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        let uosc = self.mpv_path.as_deref().and_then(|p| p.parent()).is_some_and(|d| d.join("portable_config/scripts/uosc/main.lua").exists());
+        let mut args = vec![
+            format!("--input-ipc-server={pipe}"),
+            "--vo=gpu".into(),
+            format!("--hwdec={}", s.hwdec),
+            format!("--scale={}", s.scale),
+            format!("--cscale={}", s.scale),
+            "--dscale=mitchell".into(),
+            "--correct-downscaling=yes".into(),
+            "--sigmoid-upscaling=yes".into(),
+            "--dither-depth=auto".into(),
+            format!("--deband={}", yn(s.deband)),
+            "--video-sync=display-resample".into(),
+            format!("--interpolation={}", yn(s.interpolation)),
+            "--tscale=oversample".into(),
+            format!("--brightness={}", s.brightness),
+            format!("--contrast={}", s.contrast),
+            format!("--saturation={}", s.saturation),
+            format!("--gamma={}", s.gamma),
+            format!("--sharpen={}", s.sharpen),
+            format!("--deband-threshold={}", s.deband_threshold),
+            format!("--deband-grain={}", s.deband_grain),
+            format!("--scale-antiring={}", s.antiring),
+            format!("--volume={}", s.volume),
+            format!("--mute={}", yn(s.mute)),
+            format!("--audio-delay={}", s.audio_delay),
+            format!("--sub-visibility={}", yn(s.sub_visible)),
+            format!("--sub-delay={}", s.sub_delay),
+            format!("--sub-scale={}", s.sub_scale),
+            format!("--sub-pos={}", s.sub_pos),
+            format!("--sub-font-size={}", s.sub_font_size),
+            format!("--sub-color={}", sub_colour_value(&s.sub_colour)),
+            format!("--sub-outline-size={}", s.sub_outline),
+            format!("--sub-ass-override={}", if s.sub_override { "force" } else { "scale" }),
+            format!("--volume-max={}", s.volume_max.clamp(100, 300)),
+            "--window-dragging=no".into(),
+            format!("--speed={}", s.speed),
+            "--cache=yes".into(),
+            "--cache-pause=yes".into(),
+            "--cache-pause-wait=3".into(),
+            "--cache-pause-initial=no".into(),
+            "--network-timeout=3600".into(),
+            format!("--screenshot-directory={}", self.screenshot_dir().to_string_lossy()),
+            "--demuxer-max-bytes=128MiB".into(),
+            "--demuxer-readahead-secs=120".into(),
+            format!("--alang={}", lang_arg(&s.audio_pick, &s.audio_lang)),
+            format!("--slang={}", lang_arg(&s.sub_pick, &s.sub_lang)),
+            // subtitles in the preferred language show whatever the audio language is
+            "--subs-with-matching-audio=yes".into(),
+            "--subs-fallback=default".into(),
+            "--subs-match-os-language=no".into(),
+            "--keep-open=no".into(),
+            "--force-window=immediate".into(),
+            "--input-vo-keyboard=yes".into(),
+            "--input-cursor=yes".into(),
+            "--input-default-bindings=yes".into(),
+            // dropped files go to the app window, which adds them to the playlist
+            "--drag-and-drop=no".into(),
+            // uosc (portable_config) draws the controls; stock OSC only when it is missing
+            format!("--osc={}", yn(!uosc)),
+            format!("--script-opts=thumbfast-mpv_path={}", self.mpv_path.as_deref().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default()),
+            format!("--fullscreen={}", yn(s.fullscreen || self.fullscreen.load(AtomicOrdering::Relaxed))),
+            "--cursor-autohide=1500".into(),
+            format!("--force-media-title={title}"),
+            // plain text for uosc's subtitle search box (the path is a local stream URL)
+            format!("--title={}", title.rsplit_once('.').map_or(title.as_str(), |(stem, _)| stem).replace('$', "$$")),
+        ];
+        if let Some(gpu) = self.adapter() {
+            args.push("--gpu-api=d3d11".into());
+            args.push(format!("--d3d11-adapter={gpu}"));
+        }
+        if std::env::var_os("TQP_TEST_BG").is_some() {
+            args.push("--mute=yes".into());
+        }
+        // the log file is always verbose (several MB a minute): only on request
+        if std::env::var_os("TQP_MPV_LOG").is_some() {
+            args.push(format!("--log-file={}", self.paths.data_dir.join("mpv.log").to_string_lossy()));
+        } else {
+            args.push("--msg-level=all=warn".into());
+        }
+        let af = audio_filters(s);
+        if !uosc {
+            self.message = "The on-video controls (uosc) were not found in mpv/portable_config. mpv shows its basic bar.".into();
+        }
+        if !af.is_empty() {
+            args.push(format!("--af={af}"));
+        }
+        let wid = self.video_hwnd.load(AtomicOrdering::Relaxed);
+        if wid != 0 {
+            args.push(format!("--wid={wid}"));
+        }
+        let preset = self.resolved(&s.shader);
+        let shaders = self.shader_arg(&preset);
+        if is_rtx(&preset) {
+            // the filter itself is added when the first frame arrives and the height is known
+            if s.hwdec == "nvdec" {
+                args.push("--hwdec=d3d11va".into());
+            }
+        }
+        self.vsr_scale.set(0.0);
+        *self.applied_shader.borrow_mut() = preset;
+        if !shaders.is_empty() {
+            args.push(format!("--glsl-shaders={shaders}"));
+        }
+        let resume_at = self.resume.get(&key).copied().filter(|r| *r > 5.0).map(|r| (r - 3.0).floor());
+        if let Some(r) = resume_at {
+            args.push(format!("--start={r}"));
+        }
+        let start_paused = std::mem::take(&mut self.start_paused);
+        if start_paused {
+            args.push("--pause=yes".into());
+        }
+        let local = self
+            .sources
+            .iter()
+            .find(|s| s.id == ep.0 && s.local)
+            .and_then(|s| s.files.iter().find(|f| f.file_id == ep.1))
+            .map(|f| f.rel.to_string_lossy().into_owned());
+        match local {
+            Some(path) => {
+                args.push("--".into());
+                args.push(path);
+            }
+            None => args.push(format!("http://127.0.0.1:{}/s/{}/{}", self.port, ep.0, ep.1)),
+        }
+
+        let mut child = match std::process::Command::new(&mpv)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.message = format!("mpv did not start: {e}. Check that mpv.exe is in the mpv folder next to the app.");
+                return;
+            }
+        };
+        self.playing = Some(ep);
+        self.last = Some(key.clone());
+        self.resume_key = None;
+        self.playing_key = key;
+        self.stop_chain = false;
+        self.force_finish = false;
+        self.next_card = 0;
+        self.drop_note.clear();
+        self.drop_watch.set(None);
+        self.pb = Playback::default();
+        self.skip_run = SkipRun::default();
+        self.chapters = None;
+        self.message.clear();
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = tx.send(Msg::MpvExit(generation));
+        });
+        let (itx, irx) = unbounded_channel();
+        self.ipc = Some(itx);
+        if start_paused {
+            let s = resume_at.unwrap_or(0.0) as u64;
+            let at = format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
+            self.mpv_send(json!(["show-text", format!("Continue at {at}: press Space"), 6000]));
+        }
+        tokio::spawn(ipc_task(pipe, self.tx.clone(), irx));
+    }
+
+    /// Live playback figures for the options panel, one per line.
+    fn perf(&self) -> String {
+        if self.playing.is_none() || self.pb.dur <= 0.0 {
+            return String::new();
+        }
+        format!(
+            "{:.2} fps (source {:.2}, display {:.0} Hz)\n{}, decode: {}\ndropped {}, mistimed {}",
+            self.pb.fps,
+            self.pb.source_fps,
+            self.pb.display_fps,
+            self.pb.size,
+            if self.pb.hwdec.is_empty() { "software" } else { self.pb.hwdec.as_str() },
+            self.pb.drops + self.pb.decoder_drops,
+            self.pb.mistimed
+        )
+    }
+
+    /// Ranges to skip in the file that plays. Empty until mpv has reported duration and chapters.
+    fn skip_ranges_now(&self) -> Vec<SkipRange> {
+        let (Some(id), Some(chapters)) = (self.playing, self.chapters.as_ref()) else { return Vec::new() };
+        if self.pb.dur <= 0.0 {
+            return Vec::new();
+        }
+        self.sources.iter().find(|s| s.id == id.0).map(|s| skip_ranges(&s.skips, self.pb.dur, chapters)).unwrap_or_default()
+    }
+
+    /// Called on every position report: jumps over the intro or outro when playback runs into it.
+    fn auto_skip(&mut self) {
+        if self.playing.is_none() || self.chapters.is_none() || self.pb.dur <= 0.0 {
+            return;
+        }
+        let ranges = self.skip_ranges_now();
+        let clock = self.started_at.elapsed().as_secs_f64();
+        let Some(r) = self.skip_run.step(&ranges, self.pb.pos, clock) else { return };
+        let what = if r.intro { "intro" } else { "outro" };
+        if r.end && self.next_card == 2 {
+            // "Cancel" on the Next card: this episode plays to its end
+            return;
+        }
+        if r.end {
+            if self.settings.autoplay {
+                // same as "Next episode": this one counts as watched
+                self.force_finish = true;
+                self.mpv_send(json!(["quit"]));
+            } else {
+                self.mpv_send(json!(["show-text", format!("Skipped {what}. Backspace: undo"), 4000]));
+                self.mpv_send(json!(["seek", 100, "absolute-percent+exact"]));
+            }
+        } else {
+            self.mpv_send(json!(["seek", r.to, "absolute+exact"]));
+            self.mpv_send(json!(["show-text", format!("Skipped {what}. Backspace: undo"), 4000]));
+        }
+    }
+
+    fn screenshot_dir(&self) -> PathBuf {
+        if self.settings.screenshot_dir.trim().is_empty() {
+            self.paths.resource_dir.join("screenshots")
+        } else {
+            PathBuf::from(from_portable(&self.paths.resource_dir, self.settings.screenshot_dir.trim()))
+        }
+    }
+
+    fn open_screenshots(&self) {
+        let dir = self.screenshot_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if !self.test_bg {
+            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        }
+    }
+
+    /// "Bookmarks and chapters": a list on the video. A click goes there.
+    fn bookmark_menu(&self) {
+        let marks = self.bookmarks.get(&self.playing_key).cloned().unwrap_or_default();
+        let mut items = vec![json!({ "title": "Add a bookmark here", "hint": "P", "value": "script-message tqp bookmark-add" })];
+        for t in &marks {
+            items.push(json!({ "title": format!("Bookmark {}", fmt_clock(*t)), "icon": "bookmark", "value": format!("seek {t} absolute") }));
+        }
+        for (t, title) in self.chapters.as_deref().unwrap_or_default() {
+            let title = if title.is_empty() { "Chapter".to_string() } else { title.clone() };
+            items.push(json!({ "title": title, "hint": fmt_clock(*t), "value": format!("seek {t} absolute") }));
+        }
+        if !marks.is_empty() {
+            let remove: Vec<Value> = marks
+                .iter()
+                .map(|t| json!({ "title": format!("Bookmark {}", fmt_clock(*t)), "value": format!("script-message tqp bookmark-del {t}") }))
+                .collect();
+            items.push(json!({ "title": "Remove a bookmark", "items": remove }));
+        }
+        let menu = json!({ "type": "tqp-bookmarks", "title": "Bookmarks and chapters", "items": items });
+        self.mpv_send(json!(["script-message-to", "uosc", "open-menu", menu.to_string()]));
+    }
+
+    /// Saves the frame on screen (no subtitles) to a temporary PNG and puts it on the clipboard.
+    fn copy_frame(&mut self) {
+        if self.playing.is_none() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("tqp-frame-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        self.mpv_send(json!(["screenshot-to-file", path.to_string_lossy(), "video"]));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            // wait for mpv to finish writing the file
+            let mut size = 0;
+            let mut ready = false;
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                let now = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if now > 0 && now == size {
+                    ready = true;
+                    break;
+                }
+                size = now;
+            }
+            let ok = ready && image_to_clipboard(&path);
+            let _ = std::fs::remove_file(&path);
+            let text = if ok { "Frame copied to the clipboard" } else { "The frame could not be copied. Press S to save a screenshot instead." };
+            let _ = tx.send(Msg::Note(text.to_string()));
+        });
+    }
+
+    /// "Intro starts here", "Intro ends here", "Outro starts here": take the current position.
+    fn skip_set(&mut self, what: &str) {
+        let (pos, dur) = (self.pb.pos, self.pb.dur);
+        let Some(s) = self.playing.and_then(|id| self.sources.iter_mut().find(|s| s.id == id.0)) else { return };
+        let c = &mut s.skips;
+        let note = match what {
+            "intro-start" => {
+                let end = c.intro.map(|(_, b)| b).filter(|b| *b > pos + 1.0).unwrap_or(pos + 90.0);
+                c.intro = Some((pos, end));
+                c.intro_on = true;
+                format!("Intro: {}", c.intro_text())
+            }
+            "intro-end" => {
+                let start = c.intro.map(|(a, _)| a).filter(|a| *a < pos - 1.0).unwrap_or(0.0);
+                if pos - start < 1.0 {
+                    return;
+                }
+                c.intro = Some((start, pos));
+                c.intro_on = true;
+                format!("Intro: {}", c.intro_text())
+            }
+            "outro-start" if dur > pos + 1.0 => {
+                c.outro = Some(dur - pos);
+                c.outro_from_end = true;
+                c.outro_on = true;
+                format!("Outro: {}", c.outro_text())
+            }
+            _ => return,
+        };
+        let scope = if s.local { "every local file" } else { "every episode of this torrent" };
+        // the range was set by hand: do not jump out of it now
+        self.skip_run.prev = Some(pos);
+        self.mpv_send(json!(["show-text", format!("{note}. Used for {scope}."), 4000]));
+        self.persist();
+    }
+
+    /// The backend changes a setting itself (on-video menu): apply, save, tell the panels.
+    fn change_settings(&mut self, new: Settings, note: String) {
+        let old = std::mem::replace(&mut self.settings, new);
+        self.apply_live(&old, &self.settings);
+        self.settings_seq += 1;
+        self.persist();
+        if !note.is_empty() {
+            self.mpv_send(json!(["show-text", note]));
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// `script-message tqp ...` from the on-video controls.
+    fn remote(&mut self, args: &[String]) {
+        let on = |b: bool| if b { "on" } else { "off" };
+        let arg = args.get(1).map(String::as_str).unwrap_or("");
+        let mut s = self.settings.clone();
+        match args.first().map(String::as_str).unwrap_or("") {
+            "next" => {
+                self.force_finish = true;
+                self.mpv_send(json!(["quit"]));
+            }
+            "stop" => {
+                self.stop_chain = true;
+                self.mpv_send(json!(["quit"]));
+            }
+            "next-now" => {
+                self.force_finish = true;
+                self.mpv_send(json!(["quit"]));
+            }
+            "next-cancel" => {
+                self.next_card = 2;
+                self.stop_chain = true;
+                self.mpv_send(json!(["show-text", "Nothing plays after this episode.", 3000]));
+            }
+            "prev" => self.prev(),
+            "skip-set" => self.skip_set(arg),
+            "back" => {
+                // Backspace: undo a skip made in the last 15 s, else go to the start
+                let clock = self.started_at.elapsed().as_secs_f64();
+                if self.skip_run.last.is_some_and(|(at, _)| clock - at <= 15.0) {
+                    self.remote(&["skip-undo".to_string()]);
+                } else {
+                    self.mpv_send(json!(["seek", 0, "absolute"]));
+                }
+            }
+            "copy-frame" => self.copy_frame(),
+            "open-screenshots" => self.open_screenshots(),
+            "reopen-last" => self.reopen_last(),
+            "bookmarks" => self.bookmark_menu(),
+            "bookmark-add" if self.playing.is_some() => {
+                let pos = self.pb.pos;
+                let list = self.bookmarks.entry(self.playing_key.clone()).or_default();
+                if !list.iter().any(|t| (t - pos).abs() < 1.0) {
+                    list.push(pos);
+                    list.sort_by(|a, b| a.total_cmp(b));
+                }
+                self.mpv_send(json!(["show-text", format!("Bookmark added at {}. H shows the list.", fmt_clock(pos)), 3000]));
+                self.persist();
+            }
+            "bookmark-del" => {
+                let at: f64 = arg.parse().unwrap_or(-1.0);
+                if let Some(list) = self.bookmarks.get_mut(&self.playing_key) {
+                    list.retain(|t| (t - at).abs() > 0.01);
+                    if list.is_empty() {
+                        self.bookmarks.remove(&self.playing_key);
+                    }
+                }
+                self.mpv_send(json!(["show-text", format!("Bookmark {} removed", fmt_clock(at)), 3000]));
+                self.persist();
+            }
+            "colour" => {
+                let step: i32 = args.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+                let note = match arg {
+                    "reset" => {
+                        s.brightness = 0;
+                        s.contrast = 0;
+                        s.saturation = 0;
+                        "Brightness, contrast, saturation: 0".to_string()
+                    }
+                    "brightness" => {
+                        s.brightness = (s.brightness + step).clamp(-100, 100);
+                        format!("Brightness: {:+}", s.brightness)
+                    }
+                    "contrast" => {
+                        s.contrast = (s.contrast + step).clamp(-100, 100);
+                        format!("Contrast: {:+}", s.contrast)
+                    }
+                    "saturation" => {
+                        s.saturation = (s.saturation + step).clamp(-100, 100);
+                        format!("Saturation: {:+}", s.saturation)
+                    }
+                    _ => return,
+                };
+                self.change_settings(s, note);
+            }
+            "skip-toggle" => {
+                if let Some(s) = self.playing.and_then(|id| self.sources.iter_mut().find(|s| s.id == id.0)) {
+                    let on = !(s.skips.intro_on || s.skips.outro_on);
+                    s.skips.intro_on = on;
+                    s.skips.outro_on = on;
+                    self.mpv_send(json!(["show-text", format!("Skip intro and outro: {}", if on { "on" } else { "off" }), 3000]));
+                    self.persist();
+                }
+            }
+            "skip-undo" => {
+                if let Some(at) = self.skip_run.undo() {
+                    self.mpv_send(json!(["seek", at, "absolute+exact"]));
+                    self.mpv_send(json!(["show-text", "Skip undone. Nothing more is skipped in this episode.", 4000]));
+                }
+            }
+            // these need the window: it picks them up on its next frame
+            name @ ("open-file" | "open-folder" | "paste-open" | "toggle-playlist" | "toggle-options" | "jump-to-time"
+            | "shortcuts" | "skip-setup" | "on-top") => {
+                self.requests.lock().unwrap().push(name.to_string());
+                self.ctx.request_repaint();
+            }
+            "window-size" => {
+                self.requests.lock().unwrap().push(format!("window-size {arg}"));
+                self.ctx.request_repaint();
+            }
+            "hwdec" if HWDECS.contains(&arg) => {
+                s.hwdec = arg.to_string();
+                self.change_settings(s, format!("Hardware decoding: {arg}"));
+            }
+            "toggle-fullscreen" => {
+                // one press must change it once, also when a key reaches mpv by two routes
+                if self.fs_changed.elapsed() >= Duration::from_millis(250) {
+                    self.fs_changed = Instant::now();
+                    self.fs_count.0 += 1;
+                    self.fullscreen.fetch_xor(true, AtomicOrdering::Relaxed);
+                }
+                self.ctx.request_repaint();
+            }
+            "exit-fullscreen" => {
+                self.fullscreen.store(false, AtomicOrdering::Relaxed);
+                self.ctx.request_repaint();
+            }
+            "preset" if crate::types::SHADER_PRESETS.contains(&arg) => {
+                s.shader = arg.to_string();
+                self.change_settings(s, String::new());
+            }
+            "fps" => {
+                s.show_fps = !s.show_fps;
+                self.change_settings(s, String::new());
+            }
+            "audio" => {
+                let note = match arg {
+                    "mute" => {
+                        s.mute = !s.mute;
+                        format!("Mute: {}", on(s.mute))
+                    }
+                    "normalise" => {
+                        s.normalise = !s.normalise;
+                        format!("Normalise loudness: {}", on(s.normalise))
+                    }
+                    "night" => {
+                        s.night_mode = !s.night_mode;
+                        format!("Night mode: {}", on(s.night_mode))
+                    }
+                    "voice" => {
+                        s.voice_boost = !s.voice_boost;
+                        format!("Voice boost: {}", on(s.voice_boost))
+                    }
+                    "bass" => {
+                        s.bass = if s.bass == 0 { 6 } else { 0 };
+                        format!("Bass: {:+} dB", s.bass)
+                    }
+                    "treble" => {
+                        s.treble = if s.treble == 0 { 4 } else { 0 };
+                        format!("Treble: {:+} dB", s.treble)
+                    }
+                    _ => return,
+                };
+                self.change_settings(s, note);
+            }
+            _ => {}
+        }
+    }
+
+    /// Test runs only (TQP_TEST_BG): commands from data/test-cmd.txt, one per line.
+    fn test_commands(&mut self) {
+        let path = self.paths.data_dir.join("test-cmd.txt");
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let _ = std::fs::remove_file(&path);
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let name = it.next().unwrap_or("");
+            let rest: Vec<&str> = it.collect();
+            let n = |i: usize| rest.get(i).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+            let id = (n(0), n(1));
+            let cmd = match name {
+                "play" if rest.is_empty() => Cmd::Play(None),
+                "play" => Cmd::Play(Some(id)),
+                "stop" => Cmd::Stop,
+                "next" => Cmd::Next,
+                "delete" => Cmd::DeleteData(id),
+                "download" => Cmd::DownloadNow(id),
+                "pauseep" => Cmd::PauseEpisode(id, n(2) == 1),
+                "pauseall" => Cmd::PauseAll(n(0) == 1),
+                "pausesrc" => Cmd::PauseSource(n(0), n(1) == 1),
+                "skip" => Cmd::Skip(id),
+                "filler" => Cmd::SkipFiller(id),
+                "unwatch" => Cmd::Unwatch(id),
+                "remove" => Cmd::RemoveSource(n(0)),
+                "choose" => Cmd::ChooseFiles(n(0)),
+                "cancel" => Cmd::CancelSource(n(0)),
+                "confirm" => Cmd::ConfirmSource { id: n(0), files: rest.iter().skip(1).filter_map(|x| x.parse().ok()).collect() },
+                "add" => Cmd::Add(rest.join(" ")),
+                "fillerfetch" => Cmd::FillerFetch(n(0), rest.iter().skip(1).copied().collect::<Vec<_>>().join(" ")),
+                "redraw" => Cmd::Redraw,
+                "prev" => Cmd::Prev,
+                "open" => Cmd::Open { paths: vec![PathBuf::from(rest.join(" "))], play: true },
+                "remote" => {
+                    self.remote(&rest.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+                    continue;
+                }
+                "bulk" => {
+                    let op = match rest.first().copied().unwrap_or("") {
+                        "remove" => BulkOp::Remove,
+                        "skip" => BulkOp::Skip,
+                        "download" => BulkOp::DownloadNow,
+                        "pause" => BulkOp::Pause,
+                        "resume" => BulkOp::Resume,
+                        "delete" => BulkOp::DeleteData,
+                        _ => continue,
+                    };
+                    let nums: Vec<usize> = rest.iter().skip(1).filter_map(|x| x.parse().ok()).collect();
+                    Cmd::Bulk(op, nums.chunks_exact(2).map(|c| (c[0], c[1])).collect())
+                }
+                "shader" => {
+                    let mut s = self.settings.clone();
+                    s.shader = rest.first().copied().unwrap_or("auto").to_string();
+                    self.change_settings(s, String::new());
+                    continue;
+                }
+                "set" => {
+                    // set <field> <json value>
+                    let mut v = serde_json::to_value(&self.settings).unwrap_or_default();
+                    if let (Some(k), Ok(val)) = (rest.first(), serde_json::from_str::<Value>(&rest[1.min(rest.len())..].join(" "))) {
+                        v[*k] = val;
+                        if let Ok(s) = serde_json::from_value::<Settings>(v) {
+                            self.change_settings(s, String::new());
+                        }
+                    }
+                    continue;
+                }
+                "mpv" => {
+                    if let Ok(cmd) = serde_json::from_str::<Value>(&rest.join(" ")) {
+                        self.mpv_send(cmd);
+                    }
+                    continue;
+                }
+                "limit" => {
+                    let mut s = self.settings.clone();
+                    s.down_limit_kbps = n(0) as u32;
+                    s.up_limit_kbps = n(1) as u32;
+                    self.change_settings(s, String::new());
+                    self.apply_limits();
+                    continue;
+                }
+                "dump" => {
+                    let v = self.view.lock().unwrap();
+                    let eps: Vec<String> = v
+                        .episodes
+                        .iter()
+                        .map(|e| format!("{:?} {:?} {:.0}% {} / {} {}", e.id, e.state, e.progress * 100.0, e.downloaded, e.size, e.name))
+                        .collect();
+                    let choosing: Vec<String> = v
+                        .choosing
+                        .iter()
+                        .map(|c| format!("choose {} ready={} fresh={} files={} checked={} {}", c.id, c.ready, c.fresh, c.files.len(), c.files.iter().filter(|f| f.checked).count(), c.name))
+                        .collect();
+                    let errors: Vec<String> = v.sources.iter().filter_map(|s| s.error.as_ref().map(|e| format!("error {} {e}", s.id))).collect();
+                    let text = format!(
+                        "fullscreen={} toggles_mpv={} toggles_app={} port={:?} uploaded={} playing={:?} paused={} shader={} applied={} height={} note={} started={} buffering={} down={:.0} peers={} on_disk={} all_paused={} msg={}\n{}\n{}\n{}\n",
+                        self.fullscreen.load(AtomicOrdering::Relaxed), self.fs_count.0, self.fs_count.1, v.listen_port, v.uploaded, v.playing, v.paused, self.settings.shader, self.applied_shader.borrow(), self.pb.height, v.shader_note, v.started, v.buffering, v.down_bps, v.peers, v.on_disk, v.all_paused, v.message,
+                        eps.join("\n"), choosing.join("\n"), errors.join("\n")
+                    );
+                    let text = format!("{text}net_on={} {:?}\n", v.net_on, v.nets);
+                    drop(v);
+                    let _ = std::fs::write(self.paths.data_dir.join("test-view.txt"), text);
+                    continue;
+                }
+                _ => continue,
+            };
+            let _ = self.tx.send(Msg::Cmd(cmd));
+        }
+    }
+
+    /// Adapter name for --d3d11-adapter, None for the system default.
+    fn adapter(&self) -> Option<&String> {
+        let want = self.settings.gpu.trim().to_lowercase();
+        if want.is_empty() || want == "auto" {
+            return None;
+        }
+        self.adapters.iter().find(|a| a.to_lowercase().contains(&want))
+    }
+
+    /// Corner readout: "FPS 23.98 / drops 0". Refreshed every tick while enabled.
+    fn fps_overlay(&self, show: bool) {
+        let data = if show {
+            format!("{{\\an9\\fs13\\bord1.2\\shad0}}FPS {:.2} / drops {}", self.pb.fps, self.pb.drops + self.pb.decoder_drops)
+        } else {
+            String::new()
+        };
+        let format = if show { "ass-events" } else { "none" };
+        self.mpv_send(json!({ "name": "osd-overlay", "id": 41, "format": format, "data": data, "res_x": 0, "res_y": 540 }));
+    }
+
+    fn apply_live(&self, old: &Settings, new: &Settings) {
+        if old.show_fps != new.show_fps {
+            self.fps_overlay(new.show_fps);
+        }
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        let set = |name: &str, v: Value| self.mpv_send(json!(["set_property", name, v]));
+        if old.brightness != new.brightness { set("brightness", json!(new.brightness)); }
+        if old.contrast != new.contrast { set("contrast", json!(new.contrast)); }
+        if old.saturation != new.saturation { set("saturation", json!(new.saturation)); }
+        if old.gamma != new.gamma { set("gamma", json!(new.gamma)); }
+        if old.sharpen != new.sharpen { set("sharpen", json!(new.sharpen)); }
+        if old.deband_threshold != new.deband_threshold { set("deband-threshold", json!(new.deband_threshold)); }
+        if old.deband_grain != new.deband_grain { set("deband-grain", json!(new.deband_grain)); }
+        if old.antiring != new.antiring { set("scale-antiring", json!(new.antiring)); }
+        if old.volume != new.volume { set("volume", json!(new.volume)); }
+        if old.mute != new.mute { set("mute", json!(new.mute)); }
+        if old.volume != new.volume || old.mute != new.mute { self.volume_set.set(Instant::now()); }
+        if old.audio_delay != new.audio_delay { set("audio-delay", json!(new.audio_delay)); }
+        if old.sub_visible != new.sub_visible {
+            set("sub-visibility", json!(new.sub_visible));
+            if new.sub_visible && self.expect_sid.get() == 0 && self.playing.is_some() {
+                self.choose_track(false, true);
+            }
+        }
+        if self.playing.is_some() {
+            if old.audio_lang != new.audio_lang || old.audio_pick != new.audio_pick {
+                set("alang", json!(lang_arg(&new.audio_pick, &new.audio_lang)));
+                self.choose_track(true, true);
+            }
+            if old.sub_lang != new.sub_lang || old.sub_pick != new.sub_pick {
+                set("slang", json!(lang_arg(&new.sub_pick, &new.sub_lang)));
+                self.choose_track(false, true);
+            }
+        }
+        if old.sub_delay != new.sub_delay { set("sub-delay", json!(new.sub_delay)); }
+        if old.sub_scale != new.sub_scale { set("sub-scale", json!(new.sub_scale)); }
+        if old.sub_pos != new.sub_pos { set("sub-pos", json!(new.sub_pos)); }
+        if old.sub_font_size != new.sub_font_size { set("sub-font-size", json!(new.sub_font_size)); }
+        if old.sub_colour != new.sub_colour { set("sub-color", json!(sub_colour_value(&new.sub_colour))); }
+        if old.sub_outline != new.sub_outline { set("sub-outline-size", json!(new.sub_outline)); }
+        if old.sub_override != new.sub_override { set("sub-ass-override", json!(if new.sub_override { "force" } else { "scale" })); }
+        if old.volume_max != new.volume_max { set("volume-max", json!(new.volume_max.clamp(100, 300))); }
+        if old.screenshot_dir != new.screenshot_dir { set("screenshot-directory", json!(self.screenshot_dir().to_string_lossy())); }
+        if audio_filters(old) != audio_filters(new) { set("af", json!(audio_filters(new))); }
+        if old.speed != new.speed { set("speed", json!(new.speed)); }
+        if old.scale != new.scale {
+            set("scale", json!(new.scale));
+            set("cscale", json!(new.scale));
+        }
+        if old.deband != new.deband { set("deband", json!(yn(new.deband))); }
+        if old.interpolation != new.interpolation { set("interpolation", json!(yn(new.interpolation))); }
+        if old.hwdec != new.hwdec { set("hwdec", json!(new.hwdec)); }
+        if old.shader != new.shader {
+            let preset = self.resolved(&new.shader);
+            if preset != *self.applied_shader.borrow() {
+                self.set_shaders(&preset);
+            }
+            let text = if new.shader == "auto" { format!("Enhance: auto ({preset})") } else { format!("Enhance: {preset}") };
+            self.mpv_send(json!(["show-text", text]));
+        }
+        let picture = |s: &Settings| {
+            (
+                (s.brightness, s.contrast, s.saturation, s.gamma, s.deband, s.deband_threshold, s.deband_grain, s.interpolation),
+                (s.sharpen.to_bits(), s.antiring.to_bits(), s.sub_scale.to_bits(), s.sub_delay.to_bits(), s.sub_pos, s.sub_visible),
+                (s.shader.clone(), s.scale.clone(), s.show_fps),
+            )
+        };
+        if picture(old) != picture(new) {
+            self.request_redraw();
+        }
+    }
+
+    /// Returns true when the backend task should end.
+    async fn handle(&mut self, m: Msg) -> bool {
+        match m {
+            Msg::Added { src, res } => self.on_added(src, res).await,
+            Msg::Prop(name, v) => match name.as_str() {
+                "time-pos" => if let Some(x) = v.as_f64() {
+                    self.pb.pos = x;
+                    self.auto_skip();
+                    self.next_card_check();
+                },
+                "chapter-list" => {
+                    let list = v.as_array().map(|a| {
+                        a.iter().map(|c| (c["time"].as_f64().unwrap_or(0.0), c["title"].as_str().unwrap_or("").to_string())).collect()
+                    });
+                    self.chapters = Some(list.unwrap_or_default());
+                },
+                "duration" => if let Some(x) = v.as_f64() { self.pb.dur = x },
+                "percent-pos" => if let Some(x) = v.as_f64() { self.pb.percent = x },
+                "pause" => {
+                    self.pb.paused = v.as_bool().unwrap_or(false);
+                    if self.pb.paused && self.pb.pos > 5.0 && self.pb.percent < self.settings.watched_percent {
+                        self.resume.insert(self.playing_key.clone(), self.pb.pos);
+                        self.persist();
+                    }
+                }
+                // wheel / on-video volume: mirror into the settings, never echo back to mpv
+                "volume" => {
+                    if let Some(x) = v.as_f64() {
+                        if (x - self.settings.volume).abs() > 0.01 && self.volume_set.get().elapsed() > Duration::from_millis(600) {
+                            self.settings.volume = x;
+                            self.settings_seq += 1;
+                            self.persist();
+                            self.ctx.request_repaint();
+                        }
+                    }
+                }
+                "mute" => {
+                    if let Some(x) = v.as_bool() {
+                        if x != self.settings.mute && !self.test_bg && self.volume_set.get().elapsed() > Duration::from_millis(600) {
+                            self.settings.mute = x;
+                            self.settings_seq += 1;
+                            self.persist();
+                            self.ctx.request_repaint();
+                        }
+                    }
+                }
+                "paused-for-cache" => {
+                    self.pb.buffering = v.as_bool().unwrap_or(false);
+                    self.ctx.request_repaint();
+                }
+                "cache-buffering-state" => if let Some(x) = v.as_f64() { self.pb.buffer_percent = x },
+                "mistimed-frame-count" => if let Some(x) = v.as_i64() { self.pb.mistimed = x },
+                "container-fps" => if let Some(x) = v.as_f64() { self.pb.source_fps = x },
+                "display-fps" => if let Some(x) = v.as_f64() { self.pb.display_fps = x },
+                "hwdec-current" => self.pb.hwdec = v.as_str().unwrap_or("no").to_string(),
+                "video-params" => {
+                    if let (Some(w), Some(h)) = (v["w"].as_i64(), v["h"].as_i64()) {
+                        self.pb.size = format!("{w}x{h}");
+                        self.pb.height = h;
+                        // set here, after the connection exists, so that a refusal by the driver is seen in the log
+                        let applied = self.applied_shader.borrow().clone();
+                        if is_rtx(&applied) && self.vsr_scale.get() != vsr_scale_for(h) {
+                            self.set_shaders(&applied);
+                        }
+                        if self.settings.shader == "auto" {
+                            let preset = auto_preset(h);
+                            self.auto_last = preset.to_string();
+                            if preset != *self.applied_shader.borrow() {
+                                self.set_shaders(preset);
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                }
+                "track-list" => {
+                    self.pb.tracks = v
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter(|t| t["type"] == "audio" || t["type"] == "sub")
+                                .map(|t| Track {
+                                    audio: t["type"] == "audio",
+                                    id: t["id"].as_i64().unwrap_or(0),
+                                    lang: t["lang"].as_str().unwrap_or("").to_string(),
+                                    title: t["title"].as_str().unwrap_or("").to_string(),
+                                    selected: t["selected"].as_bool().unwrap_or(false),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if self.pb.tracks_at.is_none() && !self.pb.tracks.is_empty() {
+                        self.pb.tracks_at = Some(Instant::now());
+                        self.choose_track(true, false);
+                        self.choose_track(false, false);
+                    }
+                }
+                "aid" => self.track_changed(true, &v),
+                "sid" => self.track_changed(false, &v),
+                "estimated-vf-fps" => if let Some(x) = v.as_f64() { self.pb.fps = x },
+                "frame-drop-count" => if let Some(x) = v.as_i64() { self.pb.drops = x },
+                "decoder-frame-drop-count" => if let Some(x) = v.as_i64() { self.pb.decoder_drops = x },
+                "demuxer-cache-time" => if let Some(x) = v.as_f64() { self.pb.cache_time = x },
+                _ => {}
+            },
+            Msg::Eof => self.pb.eof = true,
+            Msg::Note(text) => self.mpv_send(json!(["show-text", text, 3000])),
+            Msg::Filler(res) => {
+                if self.test_bg {
+                    let _ = std::fs::write(self.paths.data_dir.join("filler-test.txt"), format!("{} {} {}", res.ok, res.url, res.text));
+                }
+                if self.filler.as_ref().is_some_and(|f| f.busy && f.src == res.src && f.url == res.url) {
+                    self.filler = Some(res);
+                }
+            }
+            Msg::Preset(preset) => {
+                if self.playing.is_some() && self.resolved(&self.settings.shader) == preset {
+                    if self.pb.percent < self.settings.watched_percent {
+                        self.after_exit = self.playing;
+                        self.mpv_send(json!(["quit"]));
+                    } else {
+                        self.mpv_send(json!(["show-text", "This preset starts with the next episode", 4000]));
+                    }
+                }
+            }
+            Msg::VsrFail(text) => {
+                self.vsr_error = Some(text);
+                if is_rtx(&self.applied_shader.borrow().clone()) {
+                    self.set_shaders("off");
+                    self.mpv_send(json!(["show-text", "RTX Video did not start. The NVIDIA driver refused it. The preset is off for this run.", 6000]));
+                }
+            }
+            Msg::Redraw => {
+                self.redraw_pending.set(false);
+                if self.playing.is_some() && self.pb.paused {
+                    self.mpv_send(json!(["seek", 0, "relative+exact"]));
+                }
+            }
+            Msg::Remote(args) => self.remote(&args),
+            Msg::MpvExit(generation) => {
+                if generation != self.mpv_gen {
+                    return false;
+                }
+                self.ipc = None;
+                let was = self.playing.take();
+                let key = std::mem::take(&mut self.playing_key);
+                // A stream that breaks early also ends with "eof", so only the
+                // position (or an explicit Next) decides whether it was watched.
+                let finished = self.force_finish || self.pb.percent >= self.settings.watched_percent;
+                if finished {
+                    self.last = None;
+                    self.mark_watched(&key);
+                } else {
+                    if self.pb.eof {
+                        self.message = "Playback stopped before the end. The episode stays in the playlist.".into();
+                    }
+                    if self.pb.pos > 5.0 {
+                        self.resume.insert(key, self.pb.pos);
+                    }
+                    self.persist();
+                }
+                if let Some(id) = self.after_exit.take() {
+                    if self.unwatch(id).await {
+                        self.pending_play = Some(id);
+                    } else {
+                        self.play(Some(id));
+                    }
+                } else if finished && (self.pb.eof || self.force_finish) && self.settings.autoplay && !self.stop_chain {
+                    // the episode after the one that ended; never back to an earlier one
+                    let pending: HashSet<EpId> = self.pending().into_iter().map(|e| e.0).collect();
+                    if let Some(next) = next_after(&self.order(), &pending, was) {
+                        self.play(Some(next));
+                    }
+                }
+                // the last episode ran to its end: the window starts the chosen action, with a countdown
+                let pending: HashSet<EpId> = self.pending().into_iter().map(|e| e.0).collect();
+                let last = next_after(&self.order(), &pending, was).is_none();
+                if self.playing.is_none() && last && finished && self.pb.eof && !self.stop_chain && self.settings.after_queue == "close the app" {
+                    self.requests.lock().unwrap().push(format!("queue-ended {}", self.settings.after_queue));
+                    self.ctx.request_repaint();
+                }
+                if self.playing.is_none() {
+                    self.fullscreen.store(false, AtomicOrdering::Relaxed);
+                }
+                self.tick().await;
+            }
+            Msg::Cmd(c) => match c {
+                Cmd::Add(text) => {
+                    for line in text.lines() {
+                        let path = PathBuf::from(line.trim().trim_matches('"'));
+                        if path.is_absolute() && (path.is_dir() || (path.is_file() && is_video(&path))) {
+                            self.add_local(vec![path], false);
+                        } else {
+                            self.add_source(line.to_string(), None, String::new(), false, None, self.settings.ask_files);
+                        }
+                    }
+                    self.tick().await;
+                }
+                Cmd::Play(id) => {
+                    match id {
+                        // a watched episode has to be downloaded again first
+                        Some(id) if self.playing.is_none() && self.unwatch(id).await => {
+                            self.mark_earlier(id);
+                            self.pending_play = Some(id);
+                        }
+                        Some(id) if self.playing.is_none() => {
+                            self.mark_earlier(id);
+                            self.play(Some(id));
+                        }
+                        _ => self.play(id),
+                    }
+                    self.tick().await;
+                }
+                Cmd::Unwatch(id) => {
+                    self.unwatch(id).await;
+                    self.tick().await;
+                }
+                Cmd::Note(text) => self.mpv_send(json!(["show-text", text, 3000])),
+                Cmd::OpenScreenshots => self.open_screenshots(),
+                Cmd::ReopenLast => self.reopen_last(),
+                Cmd::FillerFetch(src, show) => self.filler_fetch(src, show),
+                Cmd::FillerClear => self.filler = None,
+                Cmd::ProfileDefault => {
+                    self.profile_default = Some(Profile::of(&self.settings));
+                    self.profiles.clear();
+                    self.persist();
+                }
+                Cmd::Seek(t) => {
+                    if self.playing.is_some() {
+                        self.mpv_send(json!(["seek", t, "absolute"]));
+                    }
+                }
+                Cmd::Stop => {
+                    self.stop_chain = true;
+                    self.mpv_send(json!(["quit"]));
+                }
+                Cmd::Next => {
+                    self.force_finish = true;
+                    self.mpv_send(json!(["quit"]));
+                }
+                Cmd::Fullscreen(on) => {
+                    // mpv cannot go fullscreen while embedded: the app window does it
+                    self.fs_changed = Instant::now();
+                    self.fs_count.1 += 1;
+                    self.fullscreen.store(on, AtomicOrdering::Relaxed);
+                    self.ctx.request_repaint();
+                }
+                Cmd::Key(k) => self.mpv_send(json!(["keypress", k])),
+                Cmd::Bulk(op, ids) => self.bulk(op, ids).await,
+                Cmd::Open { paths, play } => {
+                    self.add_local(paths, play);
+                    self.tick().await;
+                }
+                Cmd::Prev => self.prev(),
+                Cmd::Redraw => self.request_redraw(),
+                Cmd::DownloadNow(id) => {
+                    if let Some(key) = self.key_of(id) {
+                        self.paused_eps.remove(&key);
+                        if !self.pinned.contains(&key) {
+                            self.pinned.push(key);
+                        }
+                        self.persist();
+                        self.tick().await;
+                    }
+                }
+                Cmd::PauseEpisode(id, pause) => {
+                    if let Some(key) = self.key_of(id) {
+                        if pause {
+                            self.pinned.retain(|k| k != &key);
+                            self.paused_eps.insert(key);
+                        } else {
+                            self.paused_eps.remove(&key);
+                        }
+                        self.persist();
+                        self.tick().await;
+                    }
+                }
+                Cmd::SkipFiller(id) => {
+                    if self.playing != Some(id) {
+                        let key = self.key_of(id);
+                        let number = self
+                            .sources
+                            .iter()
+                            .find(|s| s.id == id.0)
+                            .and_then(|s| s.files.iter().find(|f| f.file_id == id.1))
+                            .and_then(|f| f.number);
+                        match (number, key) {
+                            (Some(n), _) => {
+                                if let Some(s) = self.sources.iter_mut().find(|s| s.id == id.0) {
+                                    s.skip = if s.skip.trim().is_empty() { n.to_string() } else { format!("{}, {n}", s.skip.trim()) };
+                                    s.skip_set = parse_skip(&s.skip);
+                                }
+                                self.persist();
+                            }
+                            (None, Some(key)) => self.mark_watched(&key),
+                            _ => {}
+                        }
+                        self.tick().await;
+                    }
+                }
+                Cmd::DeleteData(id) => {
+                    if self.is_local(id.0) {
+                        // local videos are never deleted
+                    } else if self.playing.is_some_and(|p| p.0 == id.0) {
+                        self.message = "Stop playback before deleting data from this torrent.".into();
+                    } else if let Some(key) = self.key_of(id) {
+                        self.pinned.retain(|k| k != &key);
+                        self.resume.remove(&key);
+                        self.paused_eps.insert(key);
+                        self.persist();
+                        self.tick().await; // deselects the file
+                        self.free(id);
+                        self.reload_source(id.0).await; // librqbit re-checks what is left
+                    }
+                }
+                Cmd::PauseAll(pause) => {
+                    let ids: Vec<usize> = self.sources.iter().map(|s| s.id).collect();
+                    for id in ids {
+                        self.pause_source(id, pause).await;
+                    }
+                    self.persist();
+                    self.tick().await;
+                }
+                Cmd::PauseSource(id, pause) => {
+                    self.pause_source(id, pause).await;
+                    self.persist();
+                    self.tick().await;
+                }
+                Cmd::Skip(id) => {
+                    if self.playing != Some(id) {
+                        if let Some((_, key, _, _)) = self.pending().into_iter().find(|e| e.0 == id) {
+                            self.mark_watched(&key);
+                        }
+                        self.tick().await;
+                    }
+                }
+                Cmd::SetSkips(id, cfg) => {
+                    if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
+                        s.skips = cfg;
+                    }
+                    self.persist();
+                    self.tick().await;
+                }
+                Cmd::SetSkip(id, text) => {
+                    if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
+                        s.skip_set = parse_skip(&text);
+                        s.skip = text;
+                    }
+                    self.persist();
+                    self.tick().await;
+                }
+                Cmd::RemoveSource(id) => {
+                    self.remove_source(id, true).await;
+                    self.tick().await;
+                }
+                Cmd::ChooseFiles(id) => {
+                    if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
+                        s.choosing = true;
+                    }
+                    self.tick().await;
+                }
+                Cmd::CancelSource(id) => {
+                    match self.sources.iter_mut().find(|s| s.id == id) {
+                        Some(s) if s.fresh => self.remove_source(id, true).await,
+                        Some(s) => s.choosing = false,
+                        None => {}
+                    }
+                    self.tick().await;
+                }
+                Cmd::ConfirmSource { id, files } => {
+                    self.confirm_source(id, files).await;
+                    self.tick().await;
+                }
+                Cmd::Settings(new) => {
+                    let old = std::mem::replace(&mut self.settings, new);
+                    self.apply_live(&old, &self.settings);
+                    self.apply_limits();
+                    self.persist();
+                    if old.prefetch != self.settings.prefetch
+                        || old.autodelete != self.settings.autodelete
+                        || old.keep_seed != self.settings.keep_seed
+                        || old.upload != self.settings.upload
+                    {
+                        self.tick().await;
+                    }
+                }
+                Cmd::Quit => {
+                    self.mpv_send(json!(["quit"]));
+                    if self.playing.is_some() && self.pb.pos > 5.0 && self.pb.percent < self.settings.watched_percent {
+                        self.resume.insert(self.playing_key.clone(), self.pb.pos);
+                    }
+                    self.persist();
+                    return true;
+                }
+            },
+        }
+        false
+    }
+}
+
+async fn ipc_task(pipe: String, tx: UnboundedSender<Msg>, mut rx: UnboundedReceiver<String>) {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let mut client = None;
+    for _ in 0..60 {
+        match ClientOptions::new().open(&pipe) {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+    let Some(client) = client else { return };
+    let (r, mut w) = tokio::io::split(client);
+    for (i, p) in ["time-pos", "duration", "percent-pos", "pause", "paused-for-cache", "cache-buffering-state", "demuxer-cache-time", "estimated-vf-fps", "frame-drop-count", "decoder-frame-drop-count", "mistimed-frame-count", "container-fps", "display-fps", "hwdec-current", "video-params", "volume", "mute", "track-list", "aid", "sid", "chapter-list"].iter().enumerate() {
+        let line = json!({ "command": ["observe_property", i + 1, p] }).to_string() + "\n";
+        if w.write_all(line.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+    // warnings only: this is how a refused RTX Video filter is noticed
+    let line = json!({ "command": ["request_log_messages", "warn"] }).to_string() + "\n";
+    if w.write_all(line.as_bytes()).await.is_err() {
+        return;
+    }
+    let mut lines = BufReader::new(r).lines();
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                match v["event"].as_str() {
+                    Some("property-change") => {
+                        if let Some(name) = v["name"].as_str() {
+                            let _ = tx.send(Msg::Prop(name.to_string(), v["data"].clone()));
+                        }
+                    }
+                    Some("end-file") if v["reason"] == "eof" => { let _ = tx.send(Msg::Eof); }
+                    Some("log-message") => {
+                        let text = v["text"].as_str().unwrap_or("").trim();
+                        if text.contains("RTX Super Resolution") && text.contains("Failed") {
+                            let _ = tx.send(Msg::VsrFail(text.to_string()));
+                        }
+                    }
+                    Some("client-message") if v["args"][0] == "tqp" => {
+                        let args = v["args"].as_array().map(|a| a.iter().skip(1).filter_map(|x| x.as_str().map(String::from)).collect());
+                        let _ = tx.send(Msg::Remote(args.unwrap_or_default()));
+                    }
+                    _ => {}
+                }
+            }
+            out = rx.recv() => {
+                let Some(out) = out else { break };
+                if w.write_all(out.as_bytes()).await.is_err() { break }
+            }
+        }
+    }
+}
+
+/// The episode to play after `was`: the first waiting one later in the list. None when nothing
+/// follows (the list does not wrap around). With no `was`, the first waiting one.
+/// Today's date on this computer's clock, as "2026-12-12".
+fn local_date() -> String {
+    // SAFETY: GetLocalTime only fills the structure it is given.
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// Free-space limit: on below the limit, off again only 0.2 GB above it, so it does not flicker.
+fn guard_state(on: bool, free: Option<u64>, limit_gb: f64) -> bool {
+    let limit = (limit_gb.max(0.0) * 1e9) as u64;
+    let Some(free) = free else { return false };
+    limit > 0 && free < if on { limit + 200_000_000 } else { limit }
+}
+
+fn next_after(order: &[EpId], pending: &HashSet<EpId>, was: Option<EpId>) -> Option<EpId> {
+    let from = match was {
+        Some(w) => order.iter().position(|e| *e == w)? + 1,
+        None => 0,
+    };
+    order[from..].iter().find(|e| pending.contains(e)).copied()
+}
+
+/// Bytes at the start and at the end of a file that lie in torrent pieces shared with the
+/// neighbouring files. `(len, 0)` when the file does not reach past those pieces.
+fn edges(offset: u64, len: u64, piece: u64) -> (u64, u64) {
+    if piece == 0 {
+        return (len, 0);
+    }
+    let head = (piece - offset % piece) % piece;
+    let tail = (offset + len) % piece;
+    if head + tail >= len { (len, 0) } else { (head, tail) }
+}
+
+/// Bytes the file really takes on disk (sparse holes not counted).
+fn allocated(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == u32::MAX && high == 0 { u64::MAX } else { ((high as u64) << 32) | low as u64 }
+}
+
+/// Turns `from..to` of the file into a sparse hole: reads as zeros, takes no disk space.
+fn punch(file: &std::fs::File, from: u64, to: u64) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+    #[repr(C)]
+    struct ZeroData {
+        offset: i64,
+        beyond: i64,
+    }
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h: *mut std::ffi::c_void,
+            code: u32,
+            input: *const std::ffi::c_void,
+            input_len: u32,
+            output: *mut std::ffi::c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+    let h = file.as_raw_handle() as *mut std::ffi::c_void;
+    let zero = ZeroData { offset: from as i64, beyond: to as i64 };
+    let mut ret = 0u32;
+    unsafe {
+        if DeviceIoControl(h, FSCTL_SET_SPARSE, null(), 0, null_mut(), 0, &mut ret, null_mut()) == 0 {
+            return false;
+        }
+        DeviceIoControl(h, FSCTL_SET_ZERO_DATA, &zero as *const ZeroData as *const _, std::mem::size_of::<ZeroData>() as u32, null_mut(), 0, &mut ret, null_mut()) != 0
+    }
+}
+
+/// Puts a PNG file on the Windows clipboard as a picture (through Windows PowerShell, no window).
+fn image_to_clipboard(path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    // background tests load the picture and leave the user's clipboard alone
+    let script = if std::env::var_os("TQP_TEST_BG").is_some() {
+        "Add-Type -AssemblyName System.Drawing; $i=[System.Drawing.Image]::FromFile($env:TQP_FRAME); if ($i.Width -lt 1) { exit 1 }; $i.Dispose()"
+    } else {
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $i=[System.Drawing.Image]::FromFile($env:TQP_FRAME); [System.Windows.Forms.Clipboard]::SetImage($i); $i.Dispose()"
+    };
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("TQP_FRAME", path)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// One stretch of a file that is skipped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SkipRange {
+    from: f64,
+    to: f64,
+    /// Intro (true) or outro and preview (false): only the on-video note differs.
+    intro: bool,
+    /// Runs to the end of the file: skipping it ends the episode.
+    end: bool,
+}
+
+/// What a chapter title says about the chapter: Some(true) intro, Some(false) outro, None other.
+fn chapter_kind(title: &str, preview: bool) -> Option<bool> {
+    let lower = title.trim().to_lowercase();
+    let word: String = lower.chars().take_while(|c| c.is_alphabetic()).collect();
+    match word.as_str() {
+        "op" | "opening" | "intro" => Some(true),
+        "ed" | "ending" | "credits" | "outro" => Some(false),
+        "preview" if preview => Some(false),
+        _ => None,
+    }
+}
+
+/// The ranges to skip in one file. Chapters named like OP, Intro, ED, Credits win: when a file
+/// has any, the typed times are not used for it.
+fn skip_ranges(cfg: &SkipCfg, dur: f64, chapters: &[(f64, String)]) -> Vec<SkipRange> {
+    let mut out = Vec::new();
+    let named = chapters.iter().any(|(_, t)| chapter_kind(t, false).is_some());
+    if named {
+        for (i, (from, title)) in chapters.iter().enumerate() {
+            let Some(intro) = chapter_kind(title, cfg.preview) else { continue };
+            let is_preview = chapter_kind(title, false).is_none();
+            if !(is_preview || if intro { cfg.intro_on } else { cfg.outro_on }) {
+                continue;
+            }
+            let to = chapters.get(i + 1).map(|c| c.0).unwrap_or(dur).min(dur);
+            if to - from > 1.0 {
+                out.push(SkipRange { from: *from, to, intro, end: to >= dur - 1.0 });
+            }
+        }
+        // ED directly followed by a skipped preview: one jump
+        let mut merged: Vec<SkipRange> = Vec::new();
+        for r in out {
+            match merged.last_mut() {
+                Some(m) if (m.to - r.from).abs() < 0.5 => {
+                    m.to = r.to;
+                    m.end = r.end;
+                }
+                _ => merged.push(r),
+            }
+        }
+        return merged;
+    }
+    if let (true, Some((from, to))) = (cfg.intro_on, cfg.intro) {
+        let to = to.min(dur);
+        if to - from > 1.0 {
+            out.push(SkipRange { from, to, intro: true, end: to >= dur - 1.0 });
+        }
+    }
+    if let (true, Some(t)) = (cfg.outro_on, cfg.outro) {
+        let from = if cfg.outro_from_end { dur - t } else { t };
+        // an outro that would start inside or before the intro is a wrong time for this file
+        let after_intro = out.last().map(|r| r.to).unwrap_or(0.0);
+        if from > after_intro && dur - from > 1.0 {
+            out.push(SkipRange { from, to: dur, intro: false, end: true });
+        }
+    }
+    out
+}
+
+/// Skipping state of one file.
+#[derive(Default)]
+struct SkipRun {
+    /// Position at the previous report.
+    prev: Option<f64>,
+    /// Nothing more is skipped in this file (undo, or the user went back into a skipped part).
+    off: bool,
+    /// The last skip: when (seconds on the app clock) and which range.
+    last: Option<(f64, SkipRange)>,
+}
+
+impl SkipRun {
+    /// Feed every position report. Returns the range to jump over when playback ran into it.
+    /// A seek into a range does not count: the user wants to see that part.
+    fn step(&mut self, ranges: &[SkipRange], pos: f64, clock: f64) -> Option<SkipRange> {
+        let prev = self.prev.replace(pos);
+        if self.off {
+            return None;
+        }
+        if let Some((at, r)) = self.last {
+            // back inside the part that was just skipped: the user wants it
+            if clock - at <= 10.0 && pos >= r.from && pos < r.to - 0.5 {
+                self.off = true;
+                return None;
+            }
+        }
+        for r in ranges {
+            if pos < r.from || pos >= r.to {
+                continue;
+            }
+            let by_playback = match prev {
+                None => pos - r.from < 2.0,
+                Some(p) => p < r.from && pos >= p && pos - p <= 2.0,
+            };
+            if by_playback {
+                self.last = Some((clock, *r));
+                self.prev = Some(r.to);
+                return Some(*r);
+            }
+        }
+        None
+    }
+
+    /// Undo the last skip: returns where to seek back to. Skipping stops for this file.
+    fn undo(&mut self) -> Option<f64> {
+        let (_, r) = self.last.take()?;
+        self.off = true;
+        Some(r.from)
+    }
+}
+
+/// Index from which watched files are kept, given how many are watched and how many to keep.
+fn kept_from(watched: usize, keep: usize) -> usize {
+    watched.saturating_sub(keep)
+}
+
+/// File ids before `id` in play order.
+fn earlier(ids: &[usize], id: usize) -> &[usize] {
+    &ids[..ids.iter().position(|i| *i == id).unwrap_or(0)]
+}
+
+/// "Episode 2" before "Episode 10".
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(|c| c.is_ascii_digit()) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s.trim_start_matches('0').to_string()
+                };
+                let (na, nb) = (take(&mut ai), take(&mut bi));
+                let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+                ai.next();
+                bi.next();
+            }
+        }
+    }
+}
+
+/// Asks mpv which DXGI adapters exist and returns the NVIDIA one's name.
+fn list_adapters(mpv: &Path) -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(out) = std::process::Command::new(mpv)
+        .arg("--d3d11-adapter=help")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let mut names: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.split_once("description: ").map(|x| x.1.trim().to_string()))
+        .filter(|d| !d.contains("Microsoft Basic"))
+        .collect();
+    names.dedup();
+    names
+}
+
+/// mpv --af value for the audio enhancers; empty when all are off.
+fn audio_filters(s: &Settings) -> String {
+    let mut f: Vec<String> = Vec::new();
+    if s.voice_boost {
+        f.push("highpass=f=90,equalizer=f=250:t=q:w=1:g=-2,equalizer=f=2800:t=q:w=0.9:g=5".into());
+    }
+    if s.bass != 0 {
+        f.push(format!("bass=g={}:f=100:w=0.7", s.bass));
+    }
+    if s.treble != 0 {
+        f.push(format!("treble=g={}:f=8000:w=0.7", s.treble));
+    }
+    if s.night_mode {
+        f.push("acompressor=threshold=-24dB:ratio=4:attack=10:release=250:knee=4:makeup=6dB,alimiter=limit=0.95".into());
+    }
+    for (gain, hz) in s.eq.iter().zip(EQ_BANDS) {
+        if *gain != 0 {
+            f.push(format!("equalizer=f={hz}:t=o:w=1:g={}", (*gain).clamp(-12, 12)));
+        }
+    }
+    if s.normalise {
+        f.push("dynaudnorm=f=250:g=15:p=0.9:m=8".into());
+    }
+    if f.is_empty() { String::new() } else { format!("lavfi=[{}]", f.join(",")) }
+}
+
+/// "26, 97, 101-106" -> {26, 97, 101, ..., 106}
+fn parse_skip(text: &str) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for tok in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let tok = tok.trim().trim_start_matches('#');
+        if let Some((a, b)) = tok.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                if a <= b && b - a <= 5000 {
+                    out.extend(a..=b);
+                }
+            }
+        } else if let Ok(n) = tok.parse::<u32>() {
+            out.insert(n);
+        }
+    }
+    out
+}
+
+/// Best-effort episode number from a file name.
+fn episode_number(name: &str) -> Option<u32> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static SE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)s\d{1,2}[ ._-]?e(\d{1,4})").unwrap());
+    static EP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z])(?:episode|ep|e)[ ._-]*(\d{1,4})(?:[^\d]|$)").unwrap());
+    static DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" - (\d{1,4})(?:v\d)?(?:[^\d]|$)").unwrap());
+    static NUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,4})(?:v\d)?(?:[^a-z0-9]|$)").unwrap());
+
+    // drop extension and [group] / (info) tags
+    let stem = name.rsplit_once('.').map(|x| x.0).unwrap_or(name);
+    let mut clean = String::new();
+    let mut depth = 0;
+    for c in stem.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => {
+                depth = (depth - 1).max(0);
+                clean.push(' ');
+            }
+            _ if depth == 0 => clean.push(c),
+            _ => {}
+        }
+    }
+    let cap = |re: &Regex| re.captures(&clean).and_then(|c| c[1].parse::<u32>().ok());
+    cap(&SE).or_else(|| cap(&EP)).or_else(|| cap(&DASH)).or_else(|| {
+        NUM.captures_iter(&clean)
+            .filter_map(|c| c[1].parse::<u32>().ok())
+            .find(|n| ![264, 265, 480, 540, 576, 720, 1080, 2160].contains(n))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numbers() {
+        assert_eq!(episode_number("[Group] Naruto - 026 [1080p][x265].mkv"), Some(26));
+        assert_eq!(episode_number("Naruto S01E101 720p.mkv"), Some(101));
+        assert_eq!(episode_number("Naruto Shippuden Episode 12 - Title.mp4"), Some(12));
+        assert_eq!(episode_number("Naruto 135 The Promise.mkv"), Some(135));
+        assert_eq!(episode_number("Naruto.Ep.007.1080p.mkv"), Some(7));
+        assert_eq!(episode_number("026. Special Report.mkv"), Some(26));
+        let s = parse_skip("26, 97 101-103;#5");
+        assert!(s.contains(&26) && s.contains(&102) && s.contains(&5) && s.len() == 6);
+    }
+
+    #[test]
+    fn skip_logic() {
+        let cfg = SkipCfg { intro_on: true, intro: Some((70.0, 160.0)), outro_on: true, outro: Some(105.0), outro_from_end: true, preview: false };
+        // outro counts from the end: differing durations give differing starts
+        let a = skip_ranges(&cfg, 1420.0, &[]);
+        assert_eq!(a, vec![
+            SkipRange { from: 70.0, to: 160.0, intro: true, end: false },
+            SkipRange { from: 1315.0, to: 1420.0, intro: false, end: true },
+        ]);
+        assert_eq!(skip_ranges(&cfg, 1500.0, &[])[1].from, 1395.0);
+        // absolute outro time
+        let abs = SkipCfg { outro_from_end: false, outro: Some(1300.0), ..cfg.clone() };
+        assert_eq!(skip_ranges(&abs, 1420.0, &[])[1].from, 1300.0);
+        // file shorter than the outro time: no outro range
+        assert_eq!(skip_ranges(&abs, 1200.0, &[]).len(), 1);
+        // switched off
+        assert!(skip_ranges(&SkipCfg { intro_on: false, outro_on: false, ..cfg.clone() }, 1420.0, &[]).is_empty());
+
+        // playback runs into the intro: skip once
+        let mut run = SkipRun::default();
+        assert_eq!(run.step(&a, 0.0, 0.0), None);
+        assert_eq!(run.step(&a, 69.9, 1.0), None);
+        assert_eq!(run.step(&a, 70.1, 1.2).map(|r| r.to), Some(160.0));
+        assert_eq!(run.step(&a, 160.0, 1.3), None);
+        // the user seeks back into it within 10 s: no more skipping in this file
+        assert_eq!(run.step(&a, 100.0, 5.0), None);
+        assert!(run.off);
+        assert_eq!(run.step(&a, 1314.9, 50.0), None);
+        assert_eq!(run.step(&a, 1315.1, 50.2), None);
+
+        // a seek into the range is not a skip; playing on from there is not either
+        let mut run = SkipRun::default();
+        assert_eq!(run.step(&a, 10.0, 0.0), None);
+        assert_eq!(run.step(&a, 100.0, 0.2), None);
+        assert_eq!(run.step(&a, 100.2, 0.4), None);
+        // later the outro is reached by playback
+        assert_eq!(run.step(&a, 1314.8, 60.0), None);
+        assert!(run.step(&a, 1315.0, 60.2).is_some_and(|r| r.end));
+
+        // undo: back to the range start, nothing more skipped
+        let mut run = SkipRun::default();
+        run.step(&a, 69.9, 0.0);
+        assert!(run.step(&a, 70.0, 0.1).is_some());
+        assert_eq!(run.undo(), Some(70.0));
+        assert_eq!(run.step(&a, 70.0, 0.3), None);
+        assert_eq!(run.step(&a, 70.2, 0.5), None);
+        assert_eq!(run.undo(), None);
+
+        // intro at 0:00: the first report is already inside
+        let zero = skip_ranges(&SkipCfg { intro: Some((0.0, 90.0)), ..cfg.clone() }, 1420.0, &[]);
+        assert_eq!(SkipRun::default().step(&zero, 0.3, 0.0).map(|r| r.to), Some(90.0));
+        // resumed far inside the intro: left alone
+        assert_eq!(SkipRun::default().step(&zero, 40.0, 0.0), None);
+
+        // chapters win over typed times
+        let ch = |t: f64, n: &str| (t, n.to_string());
+        let chapters = [ch(0.0, "Prologue"), ch(30.0, "OP"), ch(120.0, "Part A"), ch(1300.0, "Ending Theme"), ch(1390.0, "Preview")];
+        let c = skip_ranges(&cfg, 1420.0, &chapters);
+        assert_eq!(c, vec![
+            SkipRange { from: 30.0, to: 120.0, intro: true, end: false },
+            SkipRange { from: 1300.0, to: 1390.0, intro: false, end: false },
+        ]);
+        let with_preview = skip_ranges(&SkipCfg { preview: true, ..cfg.clone() }, 1420.0, &chapters);
+        assert_eq!(with_preview[1], SkipRange { from: 1300.0, to: 1420.0, intro: false, end: true });
+        // chapters without such names: typed times apply
+        assert_eq!(skip_ranges(&cfg, 1420.0, &[ch(0.0, "Chapter 1"), ch(600.0, "Chapter 2")]), a);
+        assert_eq!(chapter_kind("op1", false), Some(true));
+        assert_eq!(chapter_kind("Episode", false), None);
+        assert_eq!(chapter_kind("Credits (creditless)", false), Some(false));
+
+        assert_eq!(SkipCfg::parse_intro("1:10-2:40"), Ok(Some((70.0, 160.0))));
+        assert_eq!(SkipCfg::parse_intro("2:40-1:10"), Err(()));
+        assert_eq!(SkipCfg::parse_intro(""), Ok(None));
+        assert_eq!(SkipCfg::parse_outro("last 1:45"), Ok(Some((105.0, true))));
+        assert_eq!(SkipCfg::parse_outro("21:30"), Ok(Some((1290.0, false))));
+        assert_eq!(cfg.intro_text(), "1:10-2:40");
+        assert_eq!(cfg.outro_text(), "last 1:45");
+    }
+
+    #[test]
+    fn shortcuts_are_bound() {
+        let conf = include_str!("../assets/portable_config/input.conf");
+        let mut seen = HashSet::new();
+        for line in conf.lines() {
+            let key = line.split_whitespace().next().unwrap_or("");
+            if key.is_empty() || key == "#" && !line.contains("#!") || line.starts_with("# ") && !line.contains("#!") {
+                continue;
+            }
+            if key != "#" {
+                assert!(seen.insert(key.to_string()), "key bound twice: {key}");
+            }
+        }
+        for (_, key, _, _) in SHORTCUTS {
+            assert!(seen.contains(*key), "shown in the app but not bound: {key}");
+        }
+    }
+
+    #[test]
+    fn atomic_save_and_backup() {
+        let dir = std::env::temp_dir().join(format!("tqp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        write_atomic(&file, br#"{"prefetch":3}"#).unwrap();
+        assert!(!backup_of(&file).exists());
+        write_atomic(&file, br#"{"prefetch":4}"#).unwrap();
+        assert_eq!(read_json::<Settings>(&file).prefetch, 4);
+        assert_eq!(read_json::<Settings>(&backup_of(&file)).prefetch, 3);
+        // a damaged main file: the backup is read, and the next save keeps the good backup
+        std::fs::write(&file, b"{\"prefetch\":").unwrap();
+        assert_eq!(read_json::<Settings>(&file).prefetch, 3);
+        write_atomic(&file, br#"{"prefetch":5}"#).unwrap();
+        assert_eq!(read_json::<Settings>(&backup_of(&file)).prefetch, 3);
+        assert_eq!(read_json::<Settings>(&file).prefetch, 5);
+        // both gone: defaults
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(backup_of(&file)).unwrap();
+        assert_eq!(read_json::<Settings>(&file).prefetch, Settings::default().prefetch);
+        assert!(!dir.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_sections_fold_once() {
+        // saved by version 1.0: Audio unfolded by the user, no list of seen sections
+        let mut s: Settings = serde_json::from_str(r#"{"collapsed":["Colour","Torrents"]}"#).unwrap();
+        s.fold_new_sections(true);
+        assert!(s.collapsed.contains(&"About".to_string()) && s.collapsed.contains(&"Windows".to_string()));
+        assert!(!s.collapsed.contains(&"Audio".to_string()));
+        // the user unfolds About: it stays unfolded on the next start
+        s.collapsed.retain(|c| c != "About");
+        let mut again: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        again.fold_new_sections(true);
+        assert!(!again.collapsed.contains(&"About".to_string()));
+        // first run: the defaults stay as they are
+        let mut fresh = Settings::default();
+        fresh.fold_new_sections(false);
+        assert_eq!(fresh.collapsed, Settings::default().collapsed);
+    }
+
+    #[test]
+    fn filler_page() {
+        let page = r#"<div class="manga_canon"><span class="Label">Manga Canon Episodes:</span><span class="Episodes"><a href="x">1-25</a></span></div>
+            <div class="filler"><span class="Label">Filler Episodes:</span><span class="Episodes"><a href="javascript://" onclick="jumpToNum(26);">26</a>, <a href="j">97</a>, <a href="j">101-106</a></span></div></div>"#;
+        assert_eq!(parse_filler(page).as_deref(), Some("26, 97, 101-106"));
+        assert_eq!(parse_filler("<html>no list</html>"), None);
+        assert_eq!(parse_filler(r#"<div class="filler"><span class="Episodes">soon</span></div>"#), None);
+        assert_eq!(filler_url(FILLER_URL, " Naruto: Shippuden "), "https://www.animefillerlist.com/shows/naruto-shippuden");
+        assert_eq!(clean_show_name("[Group] Naruto (2002) - Complete 480p Dual Audio"), "Naruto");
+        assert_eq!(clean_show_name("One.Piece.S01.1080p"), "One Piece");
+        // the list goes into the skip field as it is
+        assert!(parse_skip("26, 97, 101-106").contains(&103));
+    }
+
+    #[test]
+    fn stack_chain_and_rtx_rule() {
+        let st = |c: &str, u: &str, s: &str| Stack { clean: c.into(), upscale: u.into(), sharpen: s.into(), strength: 0.5 };
+        // fixed order: clamp, clean-up, upscale, sharpen
+        assert_eq!(st("restore", "a4k-m", "adaptive").files(), ["Anime4K_Clamp_Highlights", "Anime4K_Restore_CNN_M", "Anime4K_Upscale_CNN_x2_M", "adaptive-sharpen"]);
+        // the clamp only comes with an Anime4K stage
+        assert_eq!(st("none", "fsr", "adaptive").files(), ["FSR", "adaptive-sharpen"]);
+        assert_eq!(st("denoise", "nis", "none").files(), ["Anime4K_Clamp_Highlights", "Anime4K_Denoise_Bilateral_Mode", "NVScaler"]);
+        assert!(st("none", "none", "none").files().is_empty());
+        // one upscaler at most, in every combination
+        for c in STACK_CLEAN {
+            for u in STACK_UPSCALE {
+                for s in STACK_SHARPEN {
+                    let files = st(c.0, u.0, s.0).normalised(true).files();
+                    let ups = files.iter().filter(|f| f.contains("Upscale") || f.contains("FSR") || **f == "NVScaler").count();
+                    assert!(ups <= 1, "{files:?}");
+                }
+            }
+        }
+        // RTX Video: no clean-up stage, a sharpener is allowed, and it is a filter (no upscale shader)
+        let rtx = st("restore", "rtx", "adaptive").normalised(true);
+        assert_eq!((rtx.clean.as_str(), rtx.files()), ("none", vec!["adaptive-sharpen"]));
+        assert!(is_rtx(&rtx.key()) && is_rtx("rtx") && !is_rtx("fsr") && !is_rtx(&st("none", "fsr", "none").key()));
+        // no usable RTX adapter: the scaler is used
+        assert_eq!(st("restore", "rtx", "none").normalised(false).upscale, "none");
+        // key round trip, unknown values, strength limits
+        let odd = Stack { clean: "x".into(), upscale: "a4k-l".into(), sharpen: "adaptive".into(), strength: 9.0 }.normalised(true);
+        assert_eq!(odd.key(), "custom:none:a4k-l:adaptive:1.50");
+        assert_eq!(Stack::from_key(&odd.key()), Some(odd));
+        assert_eq!(Stack::from_key("detail"), None);
+        assert_eq!((st("none", "fsr", "none").load(), st("restore", "a4k-s", "adaptive").load(), st("restore", "a4k-l", "adaptive").load()), ("light", "medium", "heavy"));
+        assert_eq!(Stack::of_preset("detail").files(), shader_files("detail"));
+    }
+
+    /// Writes every stack and its shader files to the file named in TQP_STACK_DUMP (for the mpv compile check).
+    #[test]
+    fn stack_matrix_dump() {
+        let Some(out) = std::env::var_os("TQP_STACK_DUMP") else { return };
+        let mut text = String::new();
+        for c in STACK_CLEAN {
+            for u in STACK_UPSCALE {
+                for s in STACK_SHARPEN {
+                    let st = Stack { clean: c.0.into(), upscale: u.0.into(), sharpen: s.0.into(), strength: 0.5 }.normalised(true);
+                    if st.clean == c.0 {
+                        text += &format!("{} {} {}\n", st.key(), st.load(), st.files().join(";"));
+                    }
+                }
+            }
+        }
+        std::fs::write(out, text).unwrap();
+    }
+
+    #[test]
+    fn free_space_limit() {
+        let gb = 1_000_000_000u64;
+        assert!(guard_state(false, Some(4 * gb), 5.0));
+        assert!(!guard_state(false, Some(5 * gb), 5.0));
+        assert!(guard_state(true, Some(5 * gb + 100_000_000), 5.0)); // stays on until 0.2 GB above
+        assert!(!guard_state(true, Some(5 * gb + 300_000_000), 5.0));
+        assert!(!guard_state(true, Some(0), 0.0)); // 0 = no check
+        assert!(!guard_state(false, None, 5.0));
+    }
+
+    #[test]
+    fn show_profile_round_trip() {
+        let mut a = Settings::default();
+        a.shader = "detail".into();
+        a.brightness = 3;
+        a.eq = vec![1; 10];
+        let p = Profile::of(&a);
+        let mut b = Settings::default();
+        b.prefetch = 7;
+        p.apply(&mut b);
+        assert_eq!((b.shader.as_str(), b.brightness, b.prefetch), ("detail", 3, 7));
+        assert_eq!(Profile::of(&b), p);
+    }
+
+    #[test]
+    fn open_with_commands() {
+        let add = assoc_commands(r"C:\App\TorrentQueuePlayer.exe", true);
+        let del = assoc_commands(r"C:\App\TorrentQueuePlayer.exe", false);
+        assert_eq!(add.len(), 2 + ASSOC_EXT.len());
+        assert_eq!(del.len(), 1 + ASSOC_EXT.len());
+        // this Windows user only, and never the default app of a file type
+        for c in add.iter().chain(&del) {
+            assert!(c[1].starts_with(r"HKCU\Software\Classes\"), "{c:?}");
+            assert!(c[1].contains(ASSOC_PROGID) || c[1].ends_with("OpenWithProgids"), "{c:?}");
+        }
+        assert!(add[1][4].contains("\"%1\""));
+        assert_ne!(instance_pipe(Path::new(r"C:\A")), instance_pipe(Path::new(r"C:\B")));
+        assert_eq!(instance_pipe(Path::new(r"C:\A")), instance_pipe(Path::new(r"c:\a")));
+    }
+
+    #[test]
+    fn next_episode() {
+        let order: Vec<EpId> = (1..=20).map(|i| (1, i)).collect();
+        let mut pending: HashSet<EpId> = order.iter().copied().collect();
+        // started at 10 with 1-9 unwatched: 11 follows, never 1
+        assert_eq!(next_after(&order, &pending, Some((1, 10))), Some((1, 11)));
+        // skipped or watched ones are jumped
+        pending.remove(&(1, 11));
+        pending.remove(&(1, 12));
+        assert_eq!(next_after(&order, &pending, Some((1, 10))), Some((1, 13)));
+        // the last one: stop, no wrap
+        assert_eq!(next_after(&order, &pending, Some((1, 20))), None);
+        assert_eq!(next_after(&order, &pending, None), Some((1, 1)));
+        assert_eq!(earlier(&[4, 7, 9, 12], 9), &[4, 7]);
+        assert_eq!(earlier(&[4, 7, 9, 12], 4), &[] as &[usize]);
+        // piece 1000: a file at 2500..6200 shares 500 bytes at its start and 200 at its end
+        assert_eq!(edges(2500, 3700, 1000), (500, 200));
+        // first file of the torrent, ends on a piece border: nothing shared
+        assert_eq!(edges(0, 3000, 1000), (0, 0));
+        // first file, ends inside a piece
+        assert_eq!(edges(0, 3300, 1000), (0, 300));
+        // last file starting inside a piece (its end is the torrent's end, counted as shared: harmless)
+        assert_eq!(edges(3300, 1700, 1000), (700, 0));
+        // smaller than a piece, or only made of shared pieces: keep all of it
+        assert_eq!(edges(2500, 300, 1000), (300, 0));
+        assert_eq!(edges(2500, 700, 1000), (700, 0));
+        assert_eq!(edges(2500, 3700, 0), (3700, 0));
+        // 9 watched, keep 1 for seeding: only the 9th stays
+        assert_eq!(kept_from(9, 1), 8);
+        assert_eq!(kept_from(2, 5), 0);
+        assert_eq!(kept_from(3, 0), 3);
+    }
+
+    #[test]
+    fn track_choice() {
+        let t = |audio, id, lang: &str, title: &str| Track { audio, id, lang: lang.into(), title: title.into(), selected: false };
+        let all = [t(true, 1, "jpn", "Stereo"), t(true, 2, "eng", "Dub"), t(true, 3, "eng", "Commentary")];
+        let tracks: Vec<&Track> = all.iter().collect();
+        let pick = |lang: &str, title: &str, ordinal| TrackPick { lang: lang.into(), title: title.into(), ordinal };
+        assert_eq!(resolve_pick(&tracks, &pick("eng", "Commentary", 2)), Some(3));
+        assert_eq!(resolve_pick(&tracks, &pick("eng", "Other", 0)), Some(2));
+        assert_eq!(resolve_pick(&tracks, &pick("fra", "", 0)), Some(1));
+        assert_eq!(resolve_pick(&tracks, &pick("fra", "", 9)), None);
+        assert_eq!(resolve_lang(&tracks, &lang_codes("English")), Some(2));
+        assert_eq!(lang_arg(&Some(pick("jpn", "", 0)), "English"), "jpn,eng,en,english");
+        assert_eq!(lang_arg(&None, "English"), "eng,en,english");
+    }
+
+    #[test]
+    fn portable_paths() {
+        let base = Path::new(r"C:\Apps\Player");
+        assert_eq!(to_portable(base, r"C:\Apps\Player\downloads"), "downloads");
+        assert_eq!(to_portable(base, r"c:\apps\player\Downloads\x/"), r"Downloads\x");
+        assert_eq!(to_portable(base, r"C:\Apps\Player"), ".");
+        assert_eq!(to_portable(base, r"C:\Apps\PlayerTwo\d"), r"C:\Apps\PlayerTwo\d");
+        assert_eq!(to_portable(base, r"D:\Video"), r"D:\Video");
+        assert_eq!(from_portable(base, "downloads"), r"C:\Apps\Player\downloads");
+        assert_eq!(from_portable(base, "."), r"C:\Apps\Player");
+        assert_eq!(from_portable(base, r"D:\Video"), r"D:\Video");
+        assert_eq!(from_portable(base, ""), "");
+        assert_eq!(auto_preset(480), "detail");
+        assert_eq!(auto_preset(720), "balanced");
+        assert_eq!(auto_preset(1080), "fast");
+    }
+}

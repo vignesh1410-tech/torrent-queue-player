@@ -1,0 +1,15 @@
+# build output
+/target
+/out
+
+# third-party parts downloaded by fetch-deps.ps1
+/dist
+
+# local portable copy with personal settings, playlist and downloads
+/TorrentQueuePlayer
+
+# working captures
+/shots
+
+# local helper, machine-specific
+/make-shortcut.ps1

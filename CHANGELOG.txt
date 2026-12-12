@@ -1,0 +1,47 @@
+Torrent Queue Player - changes
+==============================
+
+1.3.0 (2026-12-12)
+
+- Several networks (Options, Networks, off by default): peer connections are spread over the adapters you tick, for example Wi-Fi and a phone hotspot. Speed per adapter is shown. A metered adapter can have an allowance per day; when it is used up the adapter is dropped until the next day. The app changes nothing in the Windows network settings.
+
+1.2.0 (2026-12-12)
+
+- Find filler episodes: in a torrent card. The app fetches one page from a filler list site when you press Fetch, shows the episode numbers, and fills the filler field when you press Use this list. The address is a setting (Options, Downloads).
+- Free-space limit: all downloads stop while the download drive has less free space than the limit (default 5 GB, 0 turns it off). A note shows at the top. Downloads start again when there is room.
+- Disk space per torrent in its card, and the total in the header. Parts of files that are not downloaded do not count.
+- Next episode card: the name of the next episode shows on the video 10 s before the end, with Play now and Cancel. Cancel lets the episode play to its end and starts nothing after it.
+- Style per show: each torrent keeps its own preset, colour, sound enhancers, equaliser and subtitle style. A button copies the current style to all shows.
+
+1.1.0 (2026-12-12)
+
+Picture
+- New presets: Detail (FSRCNNX), FSR (AMD FSR 1), NIS (NVIDIA Image Scaling), RTX Video (NVIDIA driver upscaler, RTX GPUs only).
+- Auto picks Detail for video up to 576p. Before, it picked Soft.
+- A change to or from RTX Video opens the episode again at the same position.
+
+Playback
+- Skip intro and outro, per torrent. Chapter names are used when the file has them. Set times by hand otherwise.
+- Keyboard layout follows PotPlayer. The list is in Options, Keyboard shortcuts.
+- Go to time (G), bookmarks (P adds, H lists), copy frame to the clipboard (Ctrl+C).
+- Leaving fullscreen puts the window back where it was.
+- Optional: close the app when the last episode of the playlist ends, after a 30 s countdown. The app never shuts down the computer or puts it to sleep.
+
+Sound and subtitles
+- Equaliser with 10 bands and four presets. Volume limit setting.
+- Subtitle font size, colour, outline. Second subtitle line.
+
+Files
+- Recent list, and Ctrl+Y to open the most recent one again.
+- Screenshot folder setting.
+- A watched episode is removed without touching the data its neighbours share with it.
+
+App
+- One copy per app folder: starting the app again hands the file or link to the copy that runs.
+- Optional buttons to add the app to "Open with" for video files (this Windows user only).
+- Settings and playlist are saved through a temporary file, with one backup copy. A damaged file is replaced by the backup at the next start.
+- Options are grouped in sections that fold.
+
+1.0.0
+
+- First version.

@@ -1,0 +1,57 @@
+Torrent Queue Player - third-party notices
+==========================================
+
+mpv (bundled in mpv\)
+  Media player. Licensed GPLv2-or-later (parts LGPLv2.1-or-later).
+  Source: https://github.com/mpv-player/mpv
+  Windows build: https://github.com/shinchiro/mpv-winbuild-cmake
+  Includes FFmpeg (https://ffmpeg.org, LGPL/GPL) and libplacebo (LGPLv2.1+).
+  mpv is run as a separate, unmodified program.
+
+Anime4K (bundled in shaders\)
+  GLSL upscaling/restoration shaders. MIT License.
+  Copyright (c) 2019-2021 bloc97. https://github.com/bloc97/Anime4K
+
+FSRCNNX 1.1 (bundled in shaders\, used by the "Detail" preset)
+  GLSL upscaling shader. LGPL-3.0-or-later. Copyright (C) 2017-2021 igv.
+  Shipped unmodified. https://github.com/igv/FSRCNN-TensorFlow
+  License text: https://www.gnu.org/licenses/lgpl-3.0.txt
+
+adaptive-sharpen 2021-10-17 (bundled in shaders\, used by the "Detail" preset)
+  GLSL sharpening shader. BSD 2-Clause. Copyright (c) 2015-2021 bacondither.
+  One change: strength (curve_height) 1.0 -> 0.5. The license text is at the top of the file.
+  https://gist.github.com/igv/8a77e4eb8276753b54bb94c1c50c317e
+
+FSR.glsl: AMD FidelityFX Super Resolution 1.0.2 (bundled in shaders\, used by the "FSR" preset)
+  GLSL port for mpv by agyild, gist revision 2623d74 (2022-03-06). MIT License.
+  Copyright (c) 2021 Advanced Micro Devices, Inc. Shipped unmodified. The license text is at the top of the file.
+  https://gist.github.com/agyild/82219c545228d70c5604f865ce0b0ce5
+
+NVScaler.glsl: NVIDIA Image Scaling 1.0.2 (bundled in shaders\, used by the "NIS" preset)
+  GLSL port for mpv by agyild, gist revision 05f0086 (2022-02-24). MIT License.
+  Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. Shipped unmodified. The license text is at the top of the file.
+  https://gist.github.com/agyild/7e8951915b2bf24526a9343d951db214
+
+RTX Video Super Resolution (the "RTX Video" preset)
+  Not bundled. It is part of the NVIDIA graphics driver. mpv asks the driver for it through its d3d11vpp filter.
+
+librqbit
+  BitTorrent engine. Apache License 2.0.
+  https://github.com/ikatson/rqbit
+
+egui / eframe
+  GUI library. MIT OR Apache-2.0.
+  https://github.com/emilk/egui
+
+uosc 5.13.0
+  On-video controls, menus and subtitle search for mpv. LGPL-2.1.
+  Shipped unmodified in mpv/portable_config (scripts/uosc, fonts).
+  https://github.com/tomasklaen/uosc
+  License text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+
+tokio (MIT), serde (MIT OR Apache-2.0), rfd (MIT), and other Rust crates
+are used under their respective licenses; see https://crates.io for each.
+
+Full license texts: https://www.gnu.org/licenses/gpl-2.0.txt
+                    https://www.apache.org/licenses/LICENSE-2.0.txt
+                    https://opensource.org/license/mit
