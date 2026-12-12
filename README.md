@@ -60,8 +60,9 @@ Steps:
 git clone https://github.com/vignesh1410-tech/torrent-queue-player.git
 cd torrent-queue-player
 
-# 1. Build the app
-cargo build --release
+# 1. Build the app (plain `cargo build --release` also works; this script keeps your
+#    local folder names, such as C:\Users\<name>, out of the exe)
+.\build-release.ps1
 
 # 2. Download mpv, the shaders, uosc and thumbfast into dist\ (each file is checked against a pinned SHA-256)
 .\fetch-deps.ps1
