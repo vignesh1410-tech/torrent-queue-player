@@ -4752,10 +4752,11 @@ dependencies = [
 
 [[package]]
 name = "torrent-queue-player"
-version = "1.6.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "eframe",
+ "flate2",
  "fs4",
  "librqbit",
  "raw-window-handle",
@@ -4765,6 +4766,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 

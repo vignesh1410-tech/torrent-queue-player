@@ -282,6 +282,20 @@ pub struct Settings {
     pub volume_max: i32,
     /// Downloads stop while the download drive has less free space than this, in GB (0 = no check).
     pub min_free_gb: f64,
+    /// Speed limits by time of day: the night pair applies from `night_start` to `day_start`.
+    pub sched_on: bool,
+    /// "07:00"
+    pub day_start: String,
+    /// "23:00"
+    pub night_start: String,
+    pub night_down_kbps: u32,
+    pub night_up_kbps: u32,
+    /// Search pages entered by the user. None comes with the app.
+    pub search_sites: Vec<SearchSite>,
+    /// One request to GitHub at each start: is there a newer release?
+    pub update_check_start: bool,
+    /// A newer release is installed while nothing plays, without a click.
+    pub update_auto: bool,
     /// Torrent files without playable data get the Windows Hidden attribute.
     pub hide_emptied: bool,
     /// "Next episode" card: seconds before the end at which it appears (0 = never).
@@ -308,7 +322,7 @@ pub struct Settings {
 
 /// Sections that start folded. The second list holds the ones added after version 1.0.
 pub const FOLDED_AT_FIRST: &[&str] =
-    &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents", "Keyboard shortcuts", "Windows", "About", "Networks", "History"];
+    &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents", "Keyboard shortcuts", "Windows", "About", "Networks", "History", "Search"];
 const FOLDED_SINCE_1_0: &[&str] = &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents"];
 
 impl Settings {
@@ -331,6 +345,85 @@ impl Settings {
 }
 
 pub const FILLER_URL: &str = "https://www.animefillerlist.com/shows/%s";
+
+/// A search page of a web site: the address holds %s where the search words go.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchSite {
+    pub name: String,
+    pub url: String,
+}
+
+/// "07:30" -> 450 minutes since midnight.
+pub fn parse_hm(text: &str) -> Option<u16> {
+    let (h, m) = text.trim().split_once(':')?;
+    if h.is_empty() || h.len() > 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Whether `now` lies in the hours from `from` to `to` (minutes since midnight). The hours may
+/// pass midnight. Equal times mean the whole day.
+pub fn in_window(now: u16, from: u16, to: u16) -> bool {
+    if from == to {
+        true
+    } else if from < to {
+        (from..to).contains(&now)
+    } else {
+        now >= from || now < to
+    }
+}
+
+/// Hours of "Download everything": both fields empty (any time) or both a time.
+pub fn every_valid(from: &str, to: &str) -> bool {
+    (from.trim().is_empty() && to.trim().is_empty()) || (parse_hm(from).is_some() && parse_hm(to).is_some())
+}
+
+pub fn every_runs(now: u16, from: &str, to: &str) -> bool {
+    match (parse_hm(from), parse_hm(to)) {
+        (Some(a), Some(b)) => in_window(now, a, b),
+        _ => from.trim().is_empty() && to.trim().is_empty(),
+    }
+}
+
+/// Percent-encoding of search words for a web address.
+pub fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out += &format!("%{b:02X}"),
+        }
+    }
+    out
+}
+
+/// The address a search opens: the site's template with the words in place of %s.
+/// None when the template is not an http(s) address with %s, or the words are empty.
+pub fn search_url(template: &str, words: &str) -> Option<String> {
+    let t = template.trim();
+    let web = t.starts_with("https://") || t.starts_with("http://");
+    (web && t.contains("%s") && !t.contains(char::is_whitespace) && !words.trim().is_empty()).then(|| t.replace("%s", &url_encode(words.trim())))
+}
+
+/// What the window shows about updates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateView {
+    /// Newer version found, "1.9.0"; empty when none is known.
+    pub available: String,
+    /// The release has the zip and its SHA-256 file, so the app can install it.
+    pub installable: bool,
+    /// What the update is doing now; empty when nothing runs.
+    pub busy: String,
+    pub error: String,
+    /// Answer to "Check for updates".
+    pub note: String,
+    /// "Later" was clicked: no note for the rest of this run.
+    pub later: bool,
+}
 
 /// What was watched on one day.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -665,6 +758,14 @@ impl Default for Settings {
             eq: vec![0; 10],
             min_free_gb: 5.0,
             hide_emptied: true,
+            update_check_start: true,
+            update_auto: false,
+            sched_on: false,
+            day_start: "07:00".to_string(),
+            night_start: "23:00".to_string(),
+            night_down_kbps: 0,
+            night_up_kbps: 0,
+            search_sites: Vec::new(),
             mini_size: (480.0, 270.0),
             mini_pos: None,
             clip_dir: String::new(),
@@ -736,6 +837,14 @@ pub enum Cmd {
     FillerClear,
     /// Delete the watch history.
     ClearHistory,
+    /// Ask GitHub for the latest release (the button).
+    UpdateCheck,
+    /// Download, check and install the release that was found.
+    UpdateInstall,
+    /// Hide the update note for this run.
+    UpdateLater,
+    /// "Download everything" of a torrent: on or off, and its hours ("01:00", "07:00"; empty = any time).
+    SetEverything(usize, bool, String, String),
     /// Sleep timer: "off", "end", "eps 2", "min 30", "extend".
     Sleep(String),
     /// The current picture, sound and subtitle style becomes the one for all shows.
@@ -791,6 +900,11 @@ pub struct View {
     /// "Sleep timer: pauses in 12:30"; empty when none is set.
     pub sleep_note: String,
     pub history: Vec<DayStat>,
+    pub update: UpdateView,
+    /// "Night limits" or "Day limits" while the speed limits follow the time of day; else empty.
+    pub limit_set: String,
+    /// What the app can tell about the port for incoming peers, one sentence per entry.
+    pub port_note: Vec<String>,
     /// Result of the last clip export: "Clip saved: <path>" or what went wrong.
     pub clip_note: String,
     pub nets: Vec<NetView>,
@@ -882,6 +996,13 @@ pub struct SrcView {
     pub dir: String,
     /// Mean length in seconds of the episodes whose length is known (0 = none known yet).
     pub avg_dur: f64,
+    /// "Download everything" is on, its hours, and whether it runs now.
+    pub everything: bool,
+    pub every_from: String,
+    pub every_to: String,
+    pub every_now: bool,
+    /// Files in the download selection now.
+    pub wanted: usize,
 }
 
 /// Intro and outro skipping for every episode of one source. Times in seconds.

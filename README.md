@@ -23,6 +23,8 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Continues where you left off after a restart.
 - A card with the next episode shows 10 s before the end, with Play now and Cancel.
 - Disk use per torrent and in total.
+- Download everything per torrent, with optional hours (for example 01:00 to 07:00). Day and night speed limits.
+- Incoming port status. Search box for sites you enter yourself; none are bundled.
 - Optional: spread peer connections over several network adapters (Wi-Fi, Ethernet, phone hotspot), with a daily allowance for metered ones.
 
 **Picture**
@@ -51,6 +53,8 @@ The app never shuts down the computer or puts it to sleep.
 ## Download
 
 Get the zip from the [Releases](../../releases) page, unpack it anywhere, and run `TorrentQueuePlayer.exe`. There is no installer. Settings, the playlist and downloads stay inside the app folder (`data\` and `downloads\`), so the folder can be moved or copied as a whole.
+
+The app checks this repository for a newer release and installs it on a click; the zip is verified against its SHA-256 first. Settings and downloads are not touched. The check at start can be switched off in Options, About.
 
 Requirements: Windows 10 or 11, 64-bit. A dedicated GPU is needed for the heavier presets; Off and Fast run on integrated graphics.
 

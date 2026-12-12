@@ -1,6 +1,17 @@
 Torrent Queue Player - changes
 ==============================
 
+1.8.0 (2026-12-12)
+
+- Updates: the app asks GitHub for a newer release at start (Options, About: "Check for updates at start", on at first) and on the "Check for updates" button. A note under the header offers Update or Later. Update downloads the release zip from GitHub, checks it against its published SHA-256, and replaces the app's own files (the exe, mpv, shaders, LICENSES.txt, CHANGELOG.txt, icon.ico). The folders data, downloads and clips and all other files stay untouched. Then the app starts again. When the check or a copy fails, the version in use stays. "Install updates without asking" (off at first) installs while nothing plays. A release without a SHA-256 file is not installed; the note opens the Releases page instead.
+
+1.7.0 (2026-12-12)
+
+- Download everything: a switch per torrent (click the torrent's name to see it). Every episode that is not watched yet downloads, not only the next few. Optional hours, for example 01:00 to 07:00. Filler episodes stay out, the free-space limit still applies, and Delete after watching works as set.
+- Other limits at night (playlist panel, Speed limits): a second pair of speed limits between two times of day. The header shows which pair is in use.
+- Incoming port (Options, Uploading): says whether peers from the internet connected to the port in this run, and what the router answered to the UPnP port forward. The app asks no test site.
+- Search (playlist panel): search words open the search page of a site in the default browser. Sites are added by the user as a name and an address with %s. No site comes with the app, and the app fetches no results.
+
 1.6.0 (2026-12-12)
 
 - Download folder: files without playable data get the Windows Hidden attribute, so Explorer lists only episodes with data. This covers watched episodes after their data is deleted and placeholders of episodes that are not downloading yet. Emptied files stay as hidden placeholders because neighbouring episodes share small parts with them. Switch: Options, Downloads, "Hide emptied files" (on at first). Off shows all files again.

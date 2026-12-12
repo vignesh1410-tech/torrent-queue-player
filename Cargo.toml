@@ -1,6 +1,6 @@
 [package]
 name = "torrent-queue-player"
-version = "1.6.0"
+version = "1.8.0"
 edition = "2024"
 description = "Queue torrents, stream with mpv on the GPU, prefetch next episodes, auto-delete watched ones."
 
@@ -12,6 +12,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 librqbit = { version = "9.1", features = ["disable-upload"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1"
+flate2 = "1"
 reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 rfd = "0.15"

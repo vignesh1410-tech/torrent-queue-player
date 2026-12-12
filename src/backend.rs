@@ -15,6 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::net;
+use crate::update;
+use crate::upnp;
 use crate::stream::{self, Registry};
 use crate::types::*;
 
@@ -110,6 +112,11 @@ enum Msg {
     VsrFail(String),
     /// A clip was saved (or not): text for the note on the video.
     Clip(String),
+    /// Answer of the release check; true = asked for with the button.
+    UpdChecked(Result<Option<update::Release>, String>, bool),
+    UpdProgress(String),
+    /// The new version is unpacked in this folder, or why not.
+    UpdFetched(Result<PathBuf, String>),
     Filler(FillerResult),
 }
 
@@ -157,6 +164,13 @@ struct SavedSource {
     /// File indexes chosen when the torrent was added; None = every video file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     included: Option<Vec<usize>>,
+    /// "Download everything" and its hours.
+    #[serde(default)]
+    everything: bool,
+    #[serde(default)]
+    every_from: String,
+    #[serde(default)]
+    every_to: String,
 }
 
 #[derive(Clone)]
@@ -202,6 +216,10 @@ struct Source {
     stale: bool,
     /// The torrent lists web seeds (BEP 19), which librqbit cannot use.
     webseed: bool,
+    /// "Download everything": every episode left is in the download selection, inside the hours.
+    everything: bool,
+    every_from: String,
+    every_to: String,
     added: std::time::Instant,
 }
 
@@ -334,6 +352,18 @@ struct Core {
     clip_note: String,
     /// Counts ticks between two passes over the Hidden attribute; 0 = pass now.
     hide_wait: u32,
+    /// The night pair of speed limits is in use.
+    night: bool,
+    upd: UpdateView,
+    upd_src: update::Source,
+    upd_rel: Option<update::Release>,
+    /// Unpacked new version, ready to be put in place.
+    upd_new: Option<PathBuf>,
+    /// The install was started with the Update button (it may stop playback).
+    upd_clicked: bool,
+    upd_swap_at: Option<Instant>,
+    /// Most incoming connections from internet addresses counted in this run.
+    incoming_seen: u32,
     net: Option<net::Proxy>,
     net_list: Vec<net::Adapter>,
     net_counters: HashMap<String, Arc<net::Counters>>,
@@ -525,7 +555,8 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
             .build()
             .expect("tokio runtime");
         rt.block_on(async move {
-            if let (Some(dir), true) = (std::env::var_os("TQP_SELFTEST"), std::env::var_os("TQP_TEST_BG").is_some()) {
+            // the updater has its own scripted test: the playback cases stay out of it
+            if let (Some(dir), true, false) = (std::env::var_os("TQP_SELFTEST"), std::env::var_os("TQP_TEST_BG").is_some(), std::env::var_os("TQP_UPDATE_API").is_some() || std::env::var_os("TQP_UPDATE_AS").is_some()) {
                 tokio::spawn(selftest(PathBuf::from(dir), paths.data_dir.clone(), tx.clone(), view.clone()));
             }
             tokio::spawn(instance_task(instance_pipe(&paths.resource_dir), tx.clone(), shared.requests.clone()));
@@ -665,6 +696,31 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         case!("torrent: first episode is complete on disk", until(&view, 40, |v| v.episodes.iter().any(|e| e.id == t[0] && e.progress >= 0.999)).await);
         // intro 2 s to 6 s is skipped when playback enters it
         let skips = SkipCfg { intro_on: true, intro: Some((2.0, 6.0)), ..Default::default() };
+        // download everything: all 3 files join the download selection, and leave it outside the hours
+        let wanted = |v: &View| v.sources.iter().find(|s| Some(s.id) == src(v)).map(|s| s.wanted).unwrap_or(0);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let usual = wanted(&snap());
+        cmd(Cmd::SetEverything(sid, true, String::new(), String::new()));
+        case!("download everything: every episode left is selected", usual < 3 && until(&view, 10, |v| wanted(v) == 3 && v.sources.iter().find(|s| Some(s.id) == src(v)).is_some_and(|s| s.every_now)).await);
+        let hm = |m: u16| format!("{:02}:{:02}", m % 1440 / 60, m % 60);
+        let clock = local_minutes();
+        cmd(Cmd::SetEverything(sid, true, hm(clock + 120), hm(clock + 180)));
+        case!("download everything: waits outside its hours", until(&view, 10, |v| wanted(v) == usual && v.sources.iter().find(|s| Some(s.id) == src(v)).is_some_and(|s| s.everything && !s.every_now)).await);
+        cmd(Cmd::SetEverything(sid, false, String::new(), String::new()));
+        // speed limits by time of day
+        let mut l = snap().settings;
+        l.sched_on = true;
+        l.night_start = hm(clock + 1439);
+        l.day_start = hm(clock + 120);
+        cmd(Cmd::Settings(l.clone()));
+        case!("limits by time: the night pair is in use inside its hours", until(&view, 5, |v| v.limit_set == "Night limits").await);
+        l.night_start = hm(clock + 120);
+        l.day_start = hm(clock + 1439);
+        cmd(Cmd::Settings(l.clone()));
+        case!("limits by time: the day pair is in use outside them", until(&view, 5, |v| v.limit_set == "Day limits").await);
+        l.sched_on = false;
+        cmd(Cmd::Settings(l));
+        case!("port check: the app says what it sees", until(&view, 5, |v| v.limit_set.is_empty() && !v.port_note.is_empty()).await);
         cmd(Cmd::SetSkips(sid, skips));
         cmd(Cmd::Play(Some(t[0])));
         case!("torrent: episode 1 streams and starts", until(&view, 30, |v| v.playing == Some(t[0]) && v.started).await);
@@ -920,6 +976,14 @@ impl Core {
             cur_tracks: (None, None),
             clip_note: String::new(),
             hide_wait: 0,
+            night: false,
+            upd: UpdateView::default(),
+            upd_src: update::Source::from_env(),
+            upd_rel: None,
+            upd_new: None,
+            upd_clicked: false,
+            upd_swap_at: None,
+            incoming_seen: 0,
             net: proxy,
             net_list: Vec::new(),
             net_counters: HashMap::new(),
@@ -977,6 +1041,11 @@ impl Core {
             let _ = std::fs::remove_file(core.paths.data_dir.join("mpv.log"));
         }
         core.apply_limits();
+        // leftovers of an update, then one question to GitHub (not right after an update)
+        update::clean(&core.paths.resource_dir, &core.paths.data_dir);
+        if core.settings.update_check_start && !std::env::args().any(|a| a == "--updated") {
+            core.update_check(false);
+        }
         core.adapters = core.mpv_path.as_deref().map(list_adapters).unwrap_or_default();
         // putting the saved playlist back is not "opening" something
         let recent = core.recent.clone();
@@ -986,6 +1055,9 @@ impl Core {
             core.add_source(s.input, Some(dir), s.skip, s.paused, s.included, false);
             if core.sources.len() > before {
                 core.sources[before].skips = s.skips;
+                core.sources[before].everything = s.everything;
+                core.sources[before].every_from = s.every_from;
+                core.sources[before].every_to = s.every_to;
             }
         }
         if !saved.local.is_empty() {
@@ -1021,6 +1093,9 @@ impl Core {
                     skip: s.skip.clone(),
                     skips: s.skips.clone(),
                     paused: s.paused,
+                    everything: s.everything,
+                    every_from: s.every_from.clone(),
+                    every_to: s.every_to.clone(),
                     included: s.included.as_ref().map(|set| {
                         let mut v: Vec<usize> = set.iter().copied().collect();
                         v.sort_unstable();
@@ -1097,6 +1172,9 @@ impl Core {
             local: false,
             stale: false,
             webseed: input.contains("&ws=") || input.contains("?ws="),
+            everything: false,
+            every_from: String::new(),
+            every_to: String::new(),
             added: std::time::Instant::now(),
         });
         self.spawn_add(id, input, dir, paused);
@@ -1181,6 +1259,9 @@ impl Core {
                 local: true,
                 stale: false,
                 webseed: false,
+                everything: false,
+                every_from: String::new(),
+                every_to: String::new(),
                 added: std::time::Instant::now(),
             });
         }
@@ -1331,12 +1412,68 @@ impl Core {
         !(have_frac >= self.pb.percent / 100.0 + 0.10 && ahead >= 60.0)
     }
 
+    /// Speed limits by time of day: whether the night pair applies now.
+    fn night_now(&self) -> bool {
+        let s = &self.settings;
+        s.sched_on && matches!((parse_hm(&s.night_start), parse_hm(&s.day_start)), (Some(n), Some(d)) if n != d && in_window(local_minutes(), n, d))
+    }
+
+    /// Switches between the day and the night limits when their start time passes.
+    fn sched_tick(&mut self) {
+        let night = self.night_now();
+        if night != self.night {
+            self.night = night;
+            self.apply_limits();
+        }
+    }
+
+    /// Counts incoming connections from internet addresses over all torrents (every 5 s).
+    fn port_tick(&mut self) {
+        if self.ticks % 5 != 2 {
+            return;
+        }
+        let mut n = 0u32;
+        for live in self.sources.iter().filter_map(|s| s.handle.as_ref()).filter_map(|h| h.live()) {
+            let Ok(filter) = serde_json::from_value(json!({ "state": "all" })) else { return };
+            for (addr, peer) in live.per_peer_stats_snapshot(filter).peers {
+                if public_addr(&addr) {
+                    n += peer.counters.incoming_connections;
+                }
+            }
+        }
+        self.incoming_seen = self.incoming_seen.max(n);
+    }
+
+    /// What the app itself can tell about the port for incoming peers. No test site is asked.
+    fn port_note(&self) -> Vec<String> {
+        let Some(port) = self.session.announce_port() else {
+            return vec!["No port is open for incoming peers. Upload is off, or it was off when the app started.".to_string()];
+        };
+        let seen = if self.incoming_seen > 0 {
+            format!("TCP port {port} can be reached: at least {} incoming connections from internet addresses in this run.", self.incoming_seen)
+        } else {
+            format!("TCP port {port}: no incoming connection from an internet address in this run so far. This does not show that the port is closed. A peer has to try to connect first.")
+        };
+        let router = match upnp::state() {
+            upnp::Upnp::Forwarded => "Router (UPnP): the router accepted the port forward.".to_string(),
+            upnp::Upnp::Failed(e) => format!("Router (UPnP): the port forward failed: {e}"),
+            upnp::Upnp::NoRouter => "Router (UPnP): no router answered the search. The port can still be open when it is forwarded by hand or the PC has a public address.".to_string(),
+            upnp::Upnp::Unknown => "Router (UPnP): no answer yet.".to_string(),
+        };
+        vec![seen, router]
+    }
+
     fn apply_limits(&self) {
         use std::num::NonZeroU32;
         let bps = |kbps: u32| NonZeroU32::new(if kbps == 0 { 0 } else { kbps.saturating_mul(1024).max(MIN_LIMIT_BPS) });
-        self.session.ratelimits.set_download_bps(bps(self.settings.down_limit_kbps));
+        let (down, up) = if self.night_now() {
+            (self.settings.night_down_kbps, self.settings.night_up_kbps)
+        } else {
+            (self.settings.down_limit_kbps, self.settings.up_limit_kbps)
+        };
+        self.session.ratelimits.set_download_bps(bps(down));
         // upload switched off while running: the lowest limit librqbit can hold (off fully from the next start)
-        let up = if self.settings.upload { bps(self.settings.up_limit_kbps) } else { NonZeroU32::new(MIN_LIMIT_BPS) };
+        let up = if self.settings.upload { bps(up) } else { NonZeroU32::new(MIN_LIMIT_BPS) };
         self.session.ratelimits.set_upload_bps(up);
     }
 
@@ -2154,6 +2291,9 @@ impl Core {
         self.buffer_plan();
         self.storage_guard().await;
         self.net_tick();
+        self.sched_tick();
+        self.port_tick();
+        self.update_tick();
         if self.ticks % 10 == 1 {
             self.disk = self
                 .sources
@@ -2185,6 +2325,12 @@ impl Core {
                     window.insert(e.0);
                 }
             }
+        }
+
+        // "Download everything": every episode left of that torrent, inside its hours
+        let clock = local_minutes();
+        for s in self.sources.iter().filter(|s| s.everything && !s.local && every_runs(clock, &s.every_from, &s.every_to)) {
+            window.extend(pending.iter().filter(|e| e.0.0 == s.id && !self.paused_eps.contains(&e.1)).map(|e| e.0));
         }
 
         // apply download window
@@ -2253,6 +2399,9 @@ impl Core {
             filler: self.filler.clone(),
             sleep_note: self.sleep_note(),
             clip_note: self.clip_note.clone(),
+            update: self.upd.clone(),
+            limit_set: if !self.settings.sched_on { String::new() } else if self.night { "Night limits".to_string() } else { "Day limits".to_string() },
+            port_note: self.port_note(),
             history: self.history.clone(),
             nets: self.net_view(),
             net_on: self.net.is_some(),
@@ -2380,6 +2529,11 @@ impl Core {
                 disk: self.disk.get(&s.id).copied().unwrap_or(0),
                 down_bps: stats.as_ref().and_then(|st| st.live.as_ref()).map(|l| l.download_speed.mbps * 1024.0 * 1024.0).unwrap_or(0.0),
                 dir: s.dir.clone(),
+                everything: s.everything,
+                every_from: s.every_from.clone(),
+                every_to: s.every_to.clone(),
+                every_now: s.everything && every_runs(local_minutes(), &s.every_from, &s.every_to),
+                wanted: s.applied.as_ref().map(|w| w.len()).unwrap_or(0),
                 avg_dur: {
                     let known: Vec<f64> = s.files.iter().filter_map(|f| self.durations.get(&s.key(f)).copied()).collect();
                     if known.is_empty() { 0.0 } else { known.iter().sum::<f64>() / known.len() as f64 }
@@ -2615,6 +2769,93 @@ impl Core {
     }
 
     /// 10 s after a preset change: says so when more than 1% of the frames were dropped.
+    /// One request to GitHub: is there a newer release?
+    fn update_check(&mut self, manual: bool) {
+        if !self.upd.busy.is_empty() || self.upd_new.is_some() {
+            return;
+        }
+        if manual {
+            self.upd.note = "Asking GitHub.".into();
+            self.upd.error.clear();
+        }
+        let (src, tx) = (self.upd_src.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let res = update::check(&src, &update::current()).await;
+            let _ = tx.send(Msg::UpdChecked(res, manual));
+        });
+    }
+
+    /// Downloads, checks and unpacks the release that was found. `clicked`: started with the button.
+    fn update_install(&mut self, clicked: bool) {
+        let Some(rel) = self.upd_rel.clone().filter(|_| self.upd.installable) else { return };
+        if !self.upd.busy.is_empty() || self.upd_new.is_some() {
+            return;
+        }
+        self.upd.error.clear();
+        if !update::writable(&self.paths.resource_dir) {
+            self.upd.error = "The app folder cannot be written, so the update cannot be installed here. Get the new version from the Releases page.".into();
+            if clicked {
+                self.requests.lock().unwrap().push("open-releases".into());
+            }
+            return;
+        }
+        self.upd_clicked = clicked;
+        self.upd.busy = "Starting the download".into();
+        let (src, tx, dir) = (self.upd_src.clone(), self.tx.clone(), self.paths.data_dir.join("update"));
+        tokio::spawn(async move {
+            let progress = tx.clone();
+            let res = update::fetch(&src, &rel, &dir, move |text| {
+                let _ = progress.send(Msg::UpdProgress(text));
+            })
+            .await;
+            let _ = tx.send(Msg::UpdFetched(res));
+        });
+    }
+
+    /// Starts an install without a click when the setting allows it, and puts an unpacked
+    /// version in place once nothing plays.
+    fn update_tick(&mut self) {
+        if self.upd_new.is_none() {
+            let auto = self.settings.update_auto && self.upd.installable && !self.upd.later && self.upd.error.is_empty();
+            if auto && self.playing.is_none() {
+                self.update_install(false);
+            }
+            return;
+        }
+        if self.playing.is_some() {
+            self.upd.busy = "The update is ready. It is installed when playback stops.".into();
+            return;
+        }
+        if self.upd_swap_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let Some(new) = self.upd_new.take() else { return };
+        self.upd_swap_at = None;
+        self.upd.busy = "Installing".into();
+        self.persist();
+        let (app, data) = (self.paths.resource_dir.clone(), self.paths.data_dir.clone());
+        let running = std::env::current_exe().unwrap_or_else(|_| app.join("TorrentQueuePlayer.exe"));
+        let before = self.upd_src.is_test().then(|| update::tree_hash(&data, &["update"]));
+        let res = update::swap(&app, &new, &running);
+        if let (Some(before), Some(dir)) = (before, std::env::var_os("TQP_SELFTEST")) {
+            // self-test: data/ must be the same before and after the files were put in place
+            let same = before == update::tree_hash(&data, &["update"]);
+            let _ = std::fs::write(PathBuf::from(dir).join("update-test.txt"), format!("swap={} data-same={same}\n", res.is_ok()));
+        }
+        match res {
+            Ok(()) => {
+                self.upd.busy = "Starting the new version".into();
+                self.requests.lock().unwrap().push("update-restart".into());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(data.join("update"));
+                self.upd.busy.clear();
+                self.upd.error = format!("The update was not installed: {e}. The version in use stays.");
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
     fn drop_check(&mut self) {
         let Some((at, before)) = self.drop_watch.get() else { return };
         if self.playing.is_none() || self.pb.paused {
@@ -3540,6 +3781,45 @@ impl Core {
             },
             Msg::Eof => self.pb.eof = true,
             Msg::Note(text) => self.mpv_send(json!(["show-text", text, 3000])),
+            Msg::UpdChecked(res, manual) => {
+                match res {
+                    Ok(Some(rel)) => {
+                        self.upd.available = rel.version.clone();
+                        self.upd.installable = rel.sha_url.is_some() && !rel.zip_url.is_empty();
+                        self.upd.note.clear();
+                        if manual {
+                            self.upd.later = false;
+                        }
+                        self.upd_rel = Some(rel);
+                    }
+                    Ok(None) if manual => self.upd.note = "This is the newest version.".into(),
+                    Err(e) if manual => self.upd.note = format!("The check did not work: {e}. Try again later."),
+                    // at start, no answer is normal (no network): nothing is shown
+                    _ => {}
+                }
+                self.ctx.request_repaint();
+            }
+            Msg::UpdProgress(text) => {
+                self.upd.busy = text;
+                self.ctx.request_repaint();
+            }
+            Msg::UpdFetched(res) => match res {
+                Ok(new) => {
+                    self.upd_new = Some(new);
+                    if self.upd_clicked {
+                        // the click allows the update to end playback
+                        if self.playing.is_some() {
+                            self.stop_chain = true;
+                            self.mpv_send(json!(["quit"]));
+                        }
+                        self.upd_swap_at = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+                Err(e) => {
+                    self.upd.busy.clear();
+                    self.upd.error = format!("The update was not installed: {e}. The version in use stays.");
+                }
+            },
             Msg::Clip(text) => {
                 self.mpv_send(json!(["show-text", text.clone(), 6000]));
                 self.clip_note = text;
@@ -3670,6 +3950,12 @@ impl Core {
                 Cmd::ReopenLast => self.reopen_last(),
                 Cmd::FillerFetch(src, show) => self.filler_fetch(src, show),
                 Cmd::FillerClear => self.filler = None,
+                Cmd::UpdateCheck => self.update_check(true),
+                Cmd::UpdateInstall => self.update_install(true),
+                Cmd::UpdateLater => {
+                    self.upd.later = true;
+                    self.upd.error.clear();
+                }
                 Cmd::ClearHistory => {
                     self.history.clear();
                     self.persist();
@@ -3788,6 +4074,15 @@ impl Core {
                         }
                         self.tick().await;
                     }
+                }
+                Cmd::SetEverything(id, on, from, to) => {
+                    if let Some(s) = self.sources.iter_mut().find(|s| s.id == id && !s.local) {
+                        s.everything = on;
+                        s.every_from = from.trim().to_string();
+                        s.every_to = to.trim().to_string();
+                    }
+                    self.persist();
+                    self.tick().await;
                 }
                 Cmd::SetSkips(id, cfg) => {
                     if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
@@ -3915,6 +4210,26 @@ async fn ipc_task(pipe: String, tx: UnboundedSender<Msg>, mut rx: UnboundedRecei
 /// The episode to play after `was`: the first waiting one later in the list. None when nothing
 /// follows (the list does not wrap around). With no `was`, the first waiting one.
 /// Today's date on this computer's clock, as "2026-12-12".
+/// Minutes since midnight on this PC's clock.
+pub fn local_minutes() -> u16 {
+    // SAFETY: GetLocalTime only fills the structure it is given.
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    t.wHour * 60 + t.wMinute
+}
+
+/// Whether "1.2.3.4:5678" is an address on the internet (not this PC, not the local network).
+fn public_addr(addr: &str) -> bool {
+    match addr.parse::<std::net::SocketAddr>().map(|a| a.ip().to_canonical()) {
+        Ok(std::net::IpAddr::V4(ip)) => !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64),
+        Ok(std::net::IpAddr::V6(ip)) => !(ip.is_loopback() || ip.is_unspecified() || ip.segments()[0] & 0xFE00 == 0xFC00 || ip.segments()[0] & 0xFFC0 == 0xFE80),
+        Err(_) => false,
+    }
+}
+
 /// Today's date on this PC, "2026-12-12".
 pub fn today() -> String {
     local_date()
@@ -4619,6 +4934,29 @@ mod tests {
         assert!(!seasons_clear(["A S01E01.mkv", "Extras/interview.mkv"].into_iter())); // not every file: one list
         assert_eq!(clip_name("Show - 01.mkv", 83.2, 105.0), "Show - 01 0.01.23-0.01.45.mkv");
         assert_eq!(clip_name("a:b?.mkv", 0.0, 3700.0), "a_b_ 0.00.00-1.01.40.mkv");
+    }
+
+    #[test]
+    fn hours_search_and_port_rules() {
+        assert_eq!((parse_hm("07:30"), parse_hm("7:05"), parse_hm("24:00"), parse_hm("7"), parse_hm("07:5x"), parse_hm("07:5")), (Some(450), Some(425), None, None, None, None));
+        // 23:00 to 07:00 passes midnight
+        assert!(in_window(23 * 60 + 30, 23 * 60, 7 * 60) && in_window(60, 23 * 60, 7 * 60) && !in_window(12 * 60, 23 * 60, 7 * 60));
+        assert!(in_window(120, 60, 420) && !in_window(420, 60, 420) && in_window(5, 60, 60));
+        assert!(every_valid("", "") && every_valid("01:00", "07:00") && !every_valid("01:00", "") && !every_valid("1", "7"));
+        assert!(every_runs(120, "", "") && every_runs(120, "01:00", "07:00") && !every_runs(600, "01:00", "07:00") && !every_runs(120, "01:00", ""));
+        assert_eq!(search_url("https://example.org/find?q=%s", "one piece 1080p & more").as_deref(), Some("https://example.org/find?q=one+piece+1080p+%26+more"));
+        assert_eq!(search_url("example.org/find?q=%s", "x"), None);
+        assert_eq!(search_url("https://example.org/find", "x"), None);
+        assert_eq!(search_url("file:///c:/x?%s", "x"), None);
+        assert_eq!(search_url("https://example.org/?q=%s", "  "), None);
+        assert!(public_addr("8.8.8.8:6881") && !public_addr("192.168.1.20:6881") && !public_addr("127.0.0.1:1") && !public_addr("[fe80::1]:6881"));
+        assert!(public_addr("[2001:4860::1]:6881") && !public_addr("[::ffff:10.0.0.2]:1") && !public_addr("x"));
+        use upnp::{Upnp, read};
+        assert_eq!(read("successfully port forwarded", &Upnp::Unknown), Some(Upnp::Forwarded));
+        assert_eq!(read("failed to forward port: refused", &Upnp::Forwarded), Some(Upnp::Failed("refused".into())));
+        assert_eq!(read("discovered 0 endpoints", &Upnp::Unknown), Some(Upnp::NoRouter));
+        assert_eq!(read("discovered 0 endpoints", &Upnp::Forwarded), None);
+        assert_eq!(read("discovered 1 endpoints", &Upnp::Unknown), None);
     }
 
     #[test]

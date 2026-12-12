@@ -2,6 +2,8 @@
 
 mod backend;
 mod net;
+mod update;
+mod upnp;
 mod stream;
 mod types;
 
@@ -109,11 +111,21 @@ fn hint_strip(ui: &mut egui::Ui, rect: egui::Rect) {
 }
 
 fn main() -> eframe::Result {
+    upnp::install();
     // Portable: everything lives beside the exe.
     let resource_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
+    // Started by the updater: the old version is still closing. Wait until it is gone.
+    if std::env::args().any(|a| a == "--updated") {
+        for _ in 0..75 {
+            if std::fs::OpenOptions::new().write(true).open(types::instance_pipe(&resource_dir)).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
     // A copy of the app in this folder already runs: hand it the files and links, then leave.
     {
         use std::io::Write;
@@ -121,6 +133,9 @@ fn main() -> eframe::Result {
             let cwd = std::env::current_dir().unwrap_or_default();
             let mut text = String::new();
             for a in std::env::args_os().skip(1) {
+                if a.to_str().is_some_and(|t| t.starts_with("--")) {
+                    continue;
+                }
                 let p = PathBuf::from(&a);
                 if p.exists() {
                     text += &cwd.join(p).to_string_lossy();
@@ -187,6 +202,11 @@ fn main() -> eframe::Result {
                 skip_edit: HashMap::new(),
                 skips_edit: HashMap::new(),
                 open_skips: false,
+                every_edit: HashMap::new(),
+                updated_note: std::env::args().any(|a| a == "--updated"),
+                search_words: String::new(),
+                search_site: 0,
+                site_new: (String::new(), String::new()),
                 paste_open: false,
                 assoc_note: String::new(),
                 filler_open: None,
@@ -473,6 +493,14 @@ struct App {
     skips_edit: HashMap<usize, SkipsEdit>,
     /// The on-video menu asked for the intro and outro settings: unfold them once.
     open_skips: bool,
+    /// Hours of "Download everything" as typed, per torrent.
+    every_edit: HashMap<usize, (String, String)>,
+    /// This run was started by the updater: say so once.
+    updated_note: bool,
+    search_words: String,
+    search_site: usize,
+    /// Name and address of the search site that is being added.
+    site_new: (String, String),
     /// The playlist ended: the action that runs when the time is up.
     countdown: Option<(std::time::Instant, String)>,
     /// The view showed "nothing plays" since the countdown started.
@@ -901,6 +929,14 @@ fn fmt_size(bytes: u64) -> String {
     }
 }
 
+/// Hands a web address to the default browser. Background tests open nothing.
+fn open_in_browser(url: &str) {
+    if test_bg() || !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+}
+
 fn limit_drag(value: &mut u32) -> egui::DragValue<'_> {
     egui::DragValue::new(value)
         .range(0..=100_000)
@@ -1084,7 +1120,7 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 /// Sections of the options panel and of the playlist panel, in display order.
 const LEFT_SECTIONS: &[&str] =
     &["Enhancement", "Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Networks", "History", "Keyboard shortcuts", "Windows", "About"];
-const RIGHT_SECTIONS: &[&str] = &["Add", "Speed limits", "Torrents", "Up next"];
+const RIGHT_SECTIONS: &[&str] = &["Add", "Search", "Speed limits", "Torrents", "Up next"];
 
 /// Section header with a chevron. A click folds or unfolds the section. Returns true when open.
 fn section_header(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -1516,6 +1552,10 @@ impl App {
                 let up = if v.uploaded > 0 { format!("{} ({})", fmt_speed(v.up_bps), fmt_size(v.uploaded)) } else { fmt_speed(v.up_bps) };
                 stat(ui, Icon::Up, up, TERT);
                 stat(ui, Icon::Down, fmt_speed(v.down_bps), if v.down_bps > 1.0 { GREEN } else { TERT });
+                if !v.limit_set.is_empty() {
+                    ui.label(RichText::new(v.limit_set.as_str()).small().color(TERT)).tip("Speed limits follow the time of day. Change them in the playlist panel under Speed limits.");
+                    ui.add_space(8.0);
+                }
                 if let Some(free) = v.free {
                     let gb = free as f64 / 1e9;
                     ui.label(RichText::new(format!("{gb:.1} GB free")).small().color(if gb < 5.0 { RED } else { TERT }));
@@ -1571,6 +1611,55 @@ impl App {
             });
         }
         ui.painter().hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, BORDER));
+    }
+
+    /// One line under the header: a newer version, the progress of an update, or its result.
+    fn update_bar(&mut self, ui: &mut egui::Ui, v: &View) {
+        let u = &v.update;
+        egui::Frame::new().fill(CARD_HI).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text;
+                    if !u.busy.is_empty() {
+                        text = format!("Update to version {}: {}", u.available, u.busy);
+                    } else if !u.error.is_empty() {
+                        text = u.error.clone();
+                        if ui.button("Close").clicked() {
+                            self.send(Cmd::UpdateLater);
+                        }
+                        if ui.button("Releases page").tip(format!("Opens {} in the browser.", update::RELEASES_PAGE)).clicked() {
+                            open_in_browser(update::RELEASES_PAGE);
+                        }
+                    } else if !u.available.is_empty() && !u.later {
+                        text = format!("Version {} is available.", u.available);
+                        if ui.button("Later").tip("Hides this note until the app starts again.").clicked() {
+                            self.send(Cmd::UpdateLater);
+                        }
+                        if u.installable {
+                            if ui.add(primary("Update", true)).tip("Downloads the new version from GitHub, checks it against its SHA-256 and installs it. Playback stops and the app starts again. Settings and downloads stay as they are.").clicked() {
+                                self.send(Cmd::UpdateInstall);
+                            }
+                        } else if ui.button("Releases page").tip(format!("This release cannot be installed from inside the app. Opens {} in the browser.", update::RELEASES_PAGE)).clicked() {
+                            open_in_browser(update::RELEASES_PAGE);
+                        }
+                    } else {
+                        text = format!("Updated to version {}.", env!("CARGO_PKG_VERSION"));
+                        if ui.button("Close").clicked() {
+                            self.updated_note = false;
+                        }
+                        if ui.button("Changes").tip("Opens CHANGELOG.txt from the app folder.").clicked() && !test_bg() {
+                            if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
+                                let _ = std::process::Command::new("notepad.exe").arg(dir.join("CHANGELOG.txt")).spawn();
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(TEXT)).truncate());
+                    });
+                });
+            });
+        });
     }
 
     fn banners(&self, ui: &mut egui::Ui, v: &View) {
@@ -1967,6 +2056,72 @@ impl App {
     }
 
     /// Pause all, speed limits, totals.
+    /// Search on a web site the user entered. The app builds the address and hands it to the
+    /// default browser. It fetches nothing itself and knows no site of its own.
+    fn search_box(&mut self, ui: &mut egui::Ui) {
+        let sites = &mut self.settings.search_sites;
+        if sites.is_empty() {
+            ui.add(egui::Label::new(muted("No search site yet. Add the search page of a site you use: a name, and its address with %s where the search words go.")).wrap());
+        } else {
+            self.search_site = self.search_site.min(sites.len() - 1);
+            let mut go = false;
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    go |= ui.add(primary("Search", true)).tip("Opens the search page of the chosen site in the default browser. The app fetches nothing itself.").clicked();
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.search_words).hint_text("Search words").desired_width(f32::INFINITY));
+                    go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                });
+            });
+            if sites.len() > 1 {
+                egui::ComboBox::from_id_salt("search_site").width(ui.available_width()).selected_text(sites[self.search_site].name.clone()).show_ui(ui, |ui| {
+                    for (i, site) in sites.iter().enumerate() {
+                        ui.selectable_value(&mut self.search_site, i, site.name.as_str());
+                    }
+                });
+            }
+            let site = &sites[self.search_site];
+            let host = site.url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_string();
+            ui.label(muted(format!("Opens {host} in the browser.")));
+            if go {
+                if let Some(url) = types::search_url(&site.url, &self.search_words) {
+                    open_in_browser(&url);
+                }
+            }
+        }
+        let new = &mut self.site_new;
+        egui::CollapsingHeader::new(muted(format!("Sites: {}", sites.len()))).id_salt("search_sites").show(ui, |ui| {
+            let mut remove = None;
+            for (i, site) in sites.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Link("Remove")).clicked() {
+                            remove = Some(i);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(format!("{}  {}", site.name, site.url)).truncate());
+                        });
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                sites.remove(i);
+            }
+            ui.add(egui::TextEdit::singleline(&mut new.0).hint_text("Name").desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut new.1).hint_text("https://site.example/search?q=%s").desired_width(f32::INFINITY))
+                .tip("The address of the site's search page, with %s in the place of the search words. Search on the site once, copy the address from the browser and put %s where your words are.");
+            let ok = !new.0.trim().is_empty() && types::search_url(&new.1, "x").is_some();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(ok, egui::Button::new("Add site")).clicked() {
+                    sites.push(types::SearchSite { name: new.0.trim().to_string(), url: new.1.trim().to_string() });
+                    *new = (String::new(), String::new());
+                }
+                if !ok && !new.1.trim().is_empty() {
+                    ui.label(RichText::new("The address must start with https:// or http:// and hold %s.").small().color(RED));
+                }
+            });
+        });
+    }
+
     fn downloads_bar(&mut self, ui: &mut egui::Ui, v: &View) {
         let limit = limit_drag;
         ui.horizontal(|ui| {
@@ -1986,6 +2141,36 @@ impl App {
             paint_icon(ui.painter(), r.center(), Icon::Up, MUTED);
             ui.add(limit(&mut self.settings.up_limit_kbps)).tip("Upload speed limit in KB/s. Drag or type. 0 means no limit. A limit below 16 KB/s is raised to 16 KB/s.");
         });
+        let s = &mut self.settings;
+        toggle_row(ui, &mut s.sched_on, "Other limits at night", "Uses a second pair of speed limits between two times of day. The limits above apply for the rest of the day. The header shows which pair is in use. Only this app's own limits change. Windows network settings stay as they are.");
+        if s.sched_on {
+            let ok = types::parse_hm(&s.night_start).is_some() && types::parse_hm(&s.day_start).is_some() && types::parse_hm(&s.night_start) != types::parse_hm(&s.day_start);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let field = |ui: &mut egui::Ui, text: &mut String, example: &str, tip: &str| {
+                    let mut edit = egui::TextEdit::singleline(text).hint_text(example).desired_width(40.0).margin(Margin::symmetric(4, 2));
+                    if !ok {
+                        edit = edit.text_color(RED);
+                    }
+                    ui.add(edit).tip(tip);
+                };
+                ui.label(muted("From"));
+                field(ui, &mut s.night_start, "23:00", "Time at which the night limits start, for example 23:00.");
+                ui.label(muted("to"));
+                field(ui, &mut s.day_start, "07:00", "Time at which the limits above apply again, for example 07:00.");
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), egui::Sense::hover());
+                paint_icon(ui.painter(), r.center(), Icon::Down, MUTED);
+                ui.add(limit(&mut s.night_down_kbps)).tip("Download speed limit at night in KB/s. 0 means no limit.");
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), egui::Sense::hover());
+                paint_icon(ui.painter(), r.center(), Icon::Up, MUTED);
+                ui.add(limit(&mut s.night_up_kbps)).tip("Upload speed limit at night in KB/s. 0 means no limit.");
+            });
+            if !ok {
+                ui.label(RichText::new("Write two different times like 23:00 and 07:00. Until then the limits above apply.").small().color(RED));
+            } else if !v.limit_set.is_empty() {
+                ui.label(muted(format!("In use now: {}.", v.limit_set.to_lowercase())));
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(muted(format!("{} on disk  \u{00B7}  {} {}", fmt_size(v.on_disk), v.peers, if v.peers == 1 { "peer" } else { "peers" })));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2361,6 +2546,9 @@ impl App {
         self.skips_edit.retain(|id, _| v.sources.iter().any(|s| s.id == *id));
         let skip_edit = &mut self.skip_edit;
         let skips_edit = &mut self.skips_edit;
+        self.every_edit.retain(|id, _| v.sources.iter().any(|s| s.id == *id));
+        let every_edit = &mut self.every_edit;
+        let mut set_every: Option<(usize, bool, String, String)> = None;
         let open_skips = std::mem::take(&mut self.open_skips);
         if open_skips {
             // "Set up skipping" from the video menu: the cards open so the settings are in view
@@ -2571,6 +2759,35 @@ impl App {
                             filler_clear = true;
                         }
                     }
+                    // whole season
+                    if !s.local {
+                        let e = every_edit.entry(s.id).or_insert_with(|| (s.every_from.clone(), s.every_to.clone()));
+                        let mut on = s.everything;
+                        toggle_row(ui, &mut on, "Download everything", "Downloads every episode of this torrent that is not watched yet, not only the next few. Filler episodes stay out. The free-space limit still stops downloads. Delete after watching works as set. The drive needs room for all those episodes.");
+                        let ok = types::every_valid(&e.0, &e.1);
+                        if on {
+                            ui.horizontal(|ui| {
+                                let hint = "Hours in which everything downloads, for example 01:00 and 07:00. Outside them only the next few episodes download. Both fields empty means any time.";
+                                ui.label(muted("Only between")).tip(hint);
+                                let field = |ui: &mut egui::Ui, text: &mut String, example: &str| {
+                                    let mut edit = egui::TextEdit::singleline(text).hint_text(example).desired_width(40.0).margin(Margin::symmetric(4, 2));
+                                    if !ok {
+                                        edit = edit.text_color(RED);
+                                    }
+                                    ui.add(edit).tip(hint);
+                                };
+                                field(ui, &mut e.0, "01:00");
+                                ui.label(muted("and"));
+                                field(ui, &mut e.1, "07:00");
+                                let state = if !ok { "Write both times like 01:00." } else if s.every_now { "Runs now." } else { "Waits for its hours." };
+                                ui.label(RichText::new(state).small().color(if ok { MUTED } else { RED }));
+                            });
+                        }
+                        if on != s.everything || (ok && (e.0.trim() != s.every_from || e.1.trim() != s.every_to)) {
+                            let (from, to) = if ok { (e.0.clone(), e.1.clone()) } else { (s.every_from.clone(), s.every_to.clone()) };
+                            set_every = Some((s.id, on, from, to));
+                        }
+                    }
                     // intro and outro
                     let e = skips_edit.entry(s.id).or_insert_with(|| SkipsEdit::new(&s.skips));
                     if e.seen != s.skips {
@@ -2645,6 +2862,9 @@ impl App {
         }
         if let Some((id, show)) = filler_fetch {
             self.send(Cmd::FillerFetch(id, show));
+        }
+        if let Some((id, on, from, to)) = set_every {
+            self.send(Cmd::SetEverything(id, on, from, to));
         }
         if let Some((id, cfg)) = set_skips {
             self.send(Cmd::SetSkips(id, cfg));
@@ -3062,6 +3282,11 @@ impl App {
                     " eps",
                 );
             });
+            ui.label(semibold("Incoming port", 12.5));
+            for line in &v.port_note {
+                ui.add(egui::Label::new(muted(line.as_str())).wrap());
+            }
+            ui.add(egui::Label::new(muted("This is what the app sees itself. It asks no test site.")).wrap());
         });
 
         section(ui, "Downloads", |ui| {
@@ -3230,6 +3455,19 @@ impl App {
         section(ui, "About", |ui| {
             ui.label(RichText::new(format!("Torrent Queue Player {}", env!("CARGO_PKG_VERSION"))).color(TEXT));
             ui.label(muted(format!("Built {}", env!("TQP_BUILD_TIME"))));
+            ui.horizontal(|ui| {
+                if ui.button("Check for updates").tip("Asks GitHub once for the latest release of this app. The request holds the app name and version and nothing else.").clicked() {
+                    self.backend.send(Cmd::UpdateCheck);
+                }
+                if !v.update.available.is_empty() {
+                    ui.label(muted(format!("Version {} is available.", v.update.available)));
+                }
+            });
+            if !v.update.note.is_empty() {
+                ui.add(egui::Label::new(muted(v.update.note.as_str())).wrap());
+            }
+            toggle_row(ui, &mut self.settings.update_check_start, "Check for updates at start", "At each start the app asks GitHub once whether a newer release exists. The request holds the app name and version and nothing else. Without a network nothing happens.");
+            toggle_row(ui, &mut self.settings.update_auto, "Install updates without asking", "A newer release is downloaded, checked and installed while nothing plays, and the app starts again. Off: a note with an Update button shows instead.");
             ui.add_space(4.0);
             ui.label(RichText::new("Bundled components").color(TEXT));
             for (name, what, licence) in types::COMPONENTS {
@@ -3320,6 +3558,14 @@ impl eframe::App for App {
                 }
                 "on-top" => self.toggle_on_top(&ctx),
                 "mini" => self.toggle_mini(&ctx),
+                "open-releases" => open_in_browser(update::RELEASES_PAGE),
+                "update-restart" => {
+                    // the app's own new exe from its own folder, then this one closes the usual way
+                    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
+                        let _ = std::process::Command::new(dir.join("TorrentQueuePlayer.exe")).arg("--updated").current_dir(&dir).spawn();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 "focus" if !test_bg() => {
                     // a second copy was started: come to the front
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -3445,6 +3691,13 @@ impl eframe::App for App {
                 .exact_size(44.0)
                 .show_separator_line(false)
                 .show(ui, |ui| self.header(ui, &v));
+            let u = &v.update;
+            if self.updated_note || !u.busy.is_empty() || !u.error.is_empty() || (!u.available.is_empty() && !u.later) {
+                egui::Panel::top("update")
+                    .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(12, 4)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.update_bar(ui, &v));
+            }
             if !v.mpv_found || !v.shaders_found || !v.message.is_empty() || !v.guard.is_empty() {
                 egui::Panel::top("banners")
                     .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(12, 8)))
@@ -3520,6 +3773,10 @@ impl eframe::App for App {
                                     self.send(Cmd::Add(input));
                                 }
                             }
+                        }
+                        divider(ui);
+                        if section_header(ui, "Search", |_| {}) {
+                            self.search_box(ui);
                         }
                         divider(ui);
                         if section_header(ui, "Speed limits", |_| {}) {
