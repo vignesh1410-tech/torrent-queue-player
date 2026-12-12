@@ -1,0 +1,68 @@
+# Builds the portable zip on a GitHub runner.
+# - Push of a tag v<version>: builds and publishes a release with the zip and its SHA-256 file.
+# - Manual run: builds and keeps the zip as a workflow artifact, no release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $v"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        shell: pwsh
+        run: .\build-release.ps1
+
+      - name: Fetch third-party parts
+        shell: pwsh
+        run: .\fetch-deps.ps1
+
+      - name: Package
+        shell: pwsh
+        run: |
+          .\package.ps1 -Zip
+          $zip = "out\TorrentQueuePlayer-${{ steps.ver.outputs.version }}-win64.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$zip.sha256" -Value $hash -NoNewline -Encoding ascii
+          Write-Host "SHA-256 $hash"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TorrentQueuePlayer-${{ steps.ver.outputs.version }}-win64
+          path: |
+            out/*.zip
+            out/*.sha256
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          $zip = "out\TorrentQueuePlayer-$v-win64.zip"
+          $notes = "Portable build for Windows 10 and 11, 64-bit. Unpack the zip and run TorrentQueuePlayer.exe.`n`nChanges: see CHANGELOG.txt in the zip.`n`nSHA-256 of the zip: $(Get-Content "$zip.sha256")"
+          gh release create "v$v" $zip "$zip.sha256" --title "Torrent Queue Player $v" --notes $notes
