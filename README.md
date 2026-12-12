@@ -43,7 +43,9 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - English audio and subtitles by default. A track you pick by hand stays picked for the following episodes.
 - Online subtitle search, subtitle style, second subtitle line.
 - Sound enhancers (loudness normaliser, night mode, voice boost), 10-band equaliser.
-- Keyboard layout follows PotPlayer. The full list is in Options, Keyboard shortcuts.
+- Keyboard layout follows PotPlayer. Options, Keyboard shortcuts lists every action with its keys; Add key waits for the next key press. Changes are saved in `data\input.conf`; the PotPlayer layout puts everything back. An mpv default layout is included.
+- Light mode and accent colour in Options, Appearance. Text keeps a contrast of 4.5:1 or more.
+- Media keys (play/pause, next, previous, stop) and an XInput controller work while the window is in front.
 - Bookmarks, go to time, A-B repeat, screenshots, copy frame to clipboard.
 - Sleep timer: pause after a number of episodes or minutes. It pauses the video and does nothing else.
 - Mini player (Ctrl+M): a small video-only window above other windows.

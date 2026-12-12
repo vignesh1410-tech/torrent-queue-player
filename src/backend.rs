@@ -15,6 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::net;
+use crate::keys;
+use crate::pad;
 use crate::update;
 use crate::upnp;
 use crate::stream::{self, Registry};
@@ -570,6 +572,15 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
                 tokio::spawn(selftest(PathBuf::from(dir), paths.data_dir.clone(), tx.clone(), view.clone()));
             }
             tokio::spawn(instance_task(instance_pipe(&paths.resource_dir), tx.clone(), shared.requests.clone()));
+            pad::GLOBAL_MEDIA.store(settings.media_global, AtomicOrdering::Relaxed);
+            pad::CONTROLLER.store(settings.controller, AtomicOrdering::Relaxed);
+            // background tests drive these with commands; real keys and controllers stay out of them
+            if std::env::var_os("TQP_TEST_BG").is_none() {
+                let to_core = tx.clone();
+                pad::start(move |name| {
+                    let _ = to_core.send(Msg::Cmd(Cmd::Pad(name.to_string())));
+                });
+            }
             match Core::new(ctx, paths, settings, tx, view.clone(), shared).await {
                 Ok(core) => core.run(rx).await,
                 Err(e) => view.lock().unwrap().message = format!("The torrent engine did not start: {e:#}. Close other copies of the app, then start it again."),
@@ -835,6 +846,25 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
             let _ = until(&view, 15, |v| src(v).is_none()).await;
         }
     }
+    // ---- a key changed by the user, and the commands of the media keys and the controller
+    cmd(Cmd::SetKeys(vec![("F7".into(), "cycle pause".into())]));
+    cmd(Cmd::Unwatch(first));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cmd(Cmd::Play(Some(first)));
+    let up = until(&view, 25, |v| v.playing == Some(first) && v.started && !v.paused).await;
+    let merged = std::fs::read_to_string(data.join("input-merged.conf")).unwrap_or_default();
+    cmd(Cmd::Key("F7".into()));
+    case!("shortcut editor: a key added by the user works in mpv", up && merged.contains("F7 cycle pause") && until(&view, 5, |v| v.paused).await);
+    cmd(Cmd::Pad("play-pause".into()));
+    case!("media keys and controller: play/pause resumes", until(&view, 5, |v| !v.paused).await);
+    let pos = snap().pos;
+    cmd(Cmd::Pad("seek-forward".into()));
+    case!("media keys and controller: seek goes 5 s forward", until(&view, 5, |v| v.pos >= pos + 4.0).await);
+    cmd(Cmd::SetKeys(Vec::new()));
+    cmd(Cmd::Pad("stop".into()));
+    case!("media keys and controller: stop ends playback", until(&view, 8, |v| v.playing.is_none()).await);
+    case!("shortcut editor: without changes there is no data/input.conf", !data.join("input.conf").exists());
+    tokio::time::sleep(Duration::from_secs(1)).await;
     // ---- two torrents without data: the second one waits until the window reaches it
     {
         let locals: Vec<EpId> = snap().episodes.iter().filter(|e| e.local && !matches!(e.state, EpState::Watched | EpState::Skipped)).map(|e| e.id).collect();
@@ -3085,6 +3115,14 @@ impl Core {
         } else {
             args.push("--msg-level=all=warn".into());
         }
+        // keys the user changed: mpv reads the bundled file and the user's lines as one file
+        let keys = keys::Keys::load(&self.paths.resource_dir, &self.paths.data_dir);
+        if !keys.user.is_empty() {
+            let merged = self.paths.data_dir.join("input-merged.conf");
+            if std::fs::write(&merged, keys.merged_text()).is_ok() {
+                args.push(format!("--input-conf={}", merged.to_string_lossy()));
+            }
+        }
         let af = audio_filters(s);
         if !uosc {
             self.message = "The on-video controls (uosc) were not found in mpv/portable_config. mpv shows its basic bar.".into();
@@ -4036,6 +4074,42 @@ impl Core {
                 Cmd::ReopenLast => self.reopen_last(),
                 Cmd::FillerFetch(src, show) => self.filler_fetch(src, show),
                 Cmd::FillerClear => self.filler = None,
+                Cmd::SetKeys(user) => {
+                    let mut k = keys::Keys::load(&self.paths.resource_dir, &self.paths.data_dir);
+                    let old = std::mem::replace(&mut k.user, user);
+                    if let Err(e) = k.save(&self.paths.data_dir) {
+                        self.message = format!("The keys could not be saved to data/input.conf: {e}. Check that the data folder can be written.");
+                    }
+                    if self.playing.is_some() {
+                        // the video that plays takes the change at once; its menu shows the new keys from the next episode
+                        for (key, _) in old.iter().filter(|(key, _)| !k.user.iter().any(|(n, _)| n == key)) {
+                            self.mpv_send(json!(["keybind", key, k.command(key).unwrap_or("ignore")]));
+                        }
+                        for (key, cmd) in &k.user {
+                            self.mpv_send(json!(["keybind", key, cmd]));
+                        }
+                    }
+                }
+                Cmd::Pad(name) => {
+                    let playing = self.playing.is_some();
+                    match name.as_str() {
+                        "play-pause" if playing => {
+                            self.mpv_send(json!(["cycle", "pause"]));
+                            self.mpv_send(json!(["script-binding", "uosc/flash-pause-indicator"]));
+                        }
+                        "play-pause" => self.play(None),
+                        "next" if playing => self.remote(&["next".to_string()]),
+                        "prev" if playing => self.prev(),
+                        "stop" if playing => self.remote(&["stop".to_string()]),
+                        "seek-back" if playing => self.mpv_send(json!(["seek", -5])),
+                        "seek-forward" if playing => self.mpv_send(json!(["seek", 5])),
+                        "volume-up" | "volume-down" if playing => {
+                            self.mpv_send(json!(["add", "volume", if name == "volume-up" { 5 } else { -5 }]));
+                            self.mpv_send(json!(["script-binding", "uosc/flash-volume"]));
+                        }
+                        _ => {}
+                    }
+                }
                 Cmd::UpdateCheck => self.update_check(true),
                 Cmd::UpdateInstall => self.update_install(true),
                 Cmd::UpdateLater => {
@@ -4213,6 +4287,8 @@ impl Core {
                 }
                 Cmd::Settings(new) => {
                     let old = std::mem::replace(&mut self.settings, new);
+                    pad::GLOBAL_MEDIA.store(self.settings.media_global, AtomicOrdering::Relaxed);
+                    pad::CONTROLLER.store(self.settings.controller, AtomicOrdering::Relaxed);
                     self.apply_live(&old, &self.settings);
                     self.apply_limits();
                     self.persist();
@@ -5018,8 +5094,8 @@ mod tests {
                 assert!(seen.insert(key.to_string()), "key bound twice: {key}");
             }
         }
-        for (_, key, _, _) in SHORTCUTS {
-            assert!(seen.contains(*key), "shown in the app but not bound: {key}");
+        for key in ["SPACE", "PGDWN", "PGUP", "F4", "F5", "F6", "F11", "ENTER", "ESC"] {
+            assert!(seen.contains(key), "not bound: {key}");
         }
     }
 

@@ -296,6 +296,14 @@ pub struct Settings {
     pub update_check_start: bool,
     /// A newer release is installed while nothing plays, without a click.
     pub update_auto: bool,
+    /// Light panels with dark text.
+    pub light_mode: bool,
+    /// Accent colour as "#rrggbb"; empty = the orange the app ships with.
+    pub accent: String,
+    /// Media keys act while another program is in front.
+    pub media_global: bool,
+    /// A game controller (XInput) controls playback while the window is in front.
+    pub controller: bool,
     /// Torrent files without playable data get the Windows Hidden attribute.
     pub hide_emptied: bool,
     /// "Next episode" card: seconds before the end at which it appears (0 = never).
@@ -322,7 +330,7 @@ pub struct Settings {
 
 /// Sections that start folded. The second list holds the ones added after version 1.0.
 pub const FOLDED_AT_FIRST: &[&str] =
-    &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents", "Keyboard shortcuts", "Windows", "About", "Networks", "History", "Search"];
+    &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents", "Keyboard shortcuts", "Windows", "About", "Networks", "History", "Search", "Appearance"];
 const FOLDED_SINCE_1_0: &[&str] = &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents"];
 
 impl Settings {
@@ -797,6 +805,10 @@ impl Default for Settings {
             hide_emptied: true,
             update_check_start: true,
             update_auto: false,
+            light_mode: false,
+            accent: String::new(),
+            media_global: false,
+            controller: true,
             sched_on: false,
             day_start: "07:00".to_string(),
             night_start: "23:00".to_string(),
@@ -874,6 +886,11 @@ pub enum Cmd {
     FillerClear,
     /// Delete the watch history.
     ClearHistory,
+    /// The user's key lines (key, command) from the shortcut editor: saved to data/input.conf.
+    SetKeys(Vec<(String, String)>),
+    /// A media key or the controller: "play-pause", "next", "prev", "stop", "seek-back",
+    /// "seek-forward", "volume-up", "volume-down".
+    Pad(String),
     /// Ask GitHub for the latest release (the button).
     UpdateCheck,
     /// Download, check and install the release that was found.
@@ -1143,78 +1160,6 @@ pub fn instance_pipe(app_dir: &std::path::Path) -> String {
     }
     format!(r"\\.\pipe\tqp-instance-{h:016x}")
 }
-
-/// Keyboard shortcuts shown in the app: group, mpv key name, key as shown, what it does.
-/// A unit test checks that every key here is bound in input.conf.
-pub const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
-    ("Playback", "SPACE", "Space", "Play or pause"),
-    ("Playback", "PGDWN", "Page Down", "Next episode"),
-    ("Playback", "PGUP", "Page Up", "Previous episode"),
-    ("Playback", "F4", "F4", "Stop"),
-    ("Playback", "LEFT", "Left / Right", "Back or forward 5 s"),
-    ("Playback", "Ctrl+LEFT", "Ctrl+Left / Right", "Back or forward 30 s"),
-    ("Playback", "Shift+LEFT", "Shift+Left / Right", "Back or forward 60 s"),
-    ("Playback", "Ctrl+Alt+LEFT", "Ctrl+Alt+Left / Right", "Back or forward 5 min"),
-    ("Playback", "g", "G", "Go to a time"),
-    ("Playback", "BS", "Backspace", "Back to the start, or undo a skip made in the last 15 s"),
-    ("Playback", "Ctrl+BS", "Ctrl+Backspace", "Go to the middle"),
-    ("Playback", "d", "D / F", "Previous or next frame"),
-    ("Playback", "x", "X / C", "Speed down or up by 0.1"),
-    ("Playback", "z", "Z", "Speed back to 1.0"),
-    ("Playback", "Shift+PGUP", "Shift+Page Up / Down", "Previous or next chapter"),
-    ("Playback", "p", "P", "Add a bookmark at this position"),
-    ("Playback", "h", "H", "Bookmarks and chapters"),
-    ("Playback", "Alt+z", "Alt+Z", "Sleep timer"),
-    ("Playback", "Alt+x", "Alt+X", "Sleep timer: add 15 minutes or 1 episode"),
-    ("Playback", "Ctrl+k", "Ctrl+K", "Save the part between the A and B marks as a clip"),
-    ("Window", "Ctrl+m", "Ctrl+M", "Mini player, on or off"),
-    ("Playback", "HOME", "Home / End", "Previous or next subtitle line"),
-    ("Playback", "[", "[ / ]", "Set start or end of A-B repeat"),
-    ("Playback", "\\", "\\", "A-B repeat off"),
-    ("Playback", "'", "'", "Skip intro and outro: set up"),
-    ("Playback", "\"", "Shift+'", "Skip intro and outro: on or off"),
-    ("Sound", "UP", "Up / Down, mouse wheel", "Volume up or down by 5"),
-    ("Sound", "m", "M", "Mute"),
-    ("Sound", "a", "A", "Audio track list"),
-    ("Sound", "Alt+a", "Alt+A", "Next audio track"),
-    ("Sound", "<", "Shift+, / Shift+.", "Audio 0.05 s later or earlier"),
-    ("Sound", "?", "Shift+/", "Audio delay back to 0"),
-    ("Sound", "N", "Shift+N", "Normalise loudness on or off"),
-    ("Subtitles", "l", "L", "Subtitle track list"),
-    ("Subtitles", "Alt+l", "Alt+L", "Next subtitle track"),
-    ("Subtitles", "Alt+h", "Alt+H, V", "Show or hide subtitles"),
-    ("Subtitles", "Alt+o", "Alt+O", "Load a subtitle file"),
-    ("Subtitles", ".", ". / ,", "Subtitles 0.5 s earlier or later"),
-    ("Subtitles", "/", "/", "Subtitle delay back to 0"),
-    ("Subtitles", "Alt+PGUP", "Alt+Page Up / Down", "Subtitles larger or smaller"),
-    ("Subtitles", "Alt+UP", "Alt+Up / Down", "Subtitles higher or lower"),
-    ("Picture", "w", "W / E", "Brightness down or up"),
-    ("Picture", "r", "R / T", "Contrast down or up"),
-    ("Picture", "y", "Y / U", "Saturation down or up"),
-    ("Picture", "i", "I / O", "Hue down or up"),
-    ("Picture", "q", "Q", "Brightness, contrast and saturation back to 0"),
-    ("Picture", "Ctrl+z", "Ctrl+Z / Ctrl+P", "Flip left-right or top-bottom"),
-    ("Picture", "Alt+k", "Alt+K", "Rotate by 90 degrees"),
-    ("Picture", "Ctrl+i", "Ctrl+I", "Deinterlace on or off"),
-    ("Picture", "Ctrl+F6", "Ctrl+F6", "Aspect ratio: 16:9, 4:3, 2.35:1, original"),
-    ("Picture", "KP9", "Numpad 9 / 1", "Zoom in or out"),
-    ("Picture", "KP5", "Numpad 5", "Zoom, stretch and position back to normal"),
-    ("Picture", "s", "S", "Save a screenshot with subtitles"),
-    ("Picture", "Ctrl+e", "Ctrl+E", "Save a screenshot without subtitles"),
-    ("Picture", "Ctrl+c", "Ctrl+C", "Copy the frame to the clipboard"),
-    ("Window", "ENTER", "Enter, Alt+Enter, F11, double-click", "Fullscreen on or off"),
-    ("Window", "ESC", "Esc", "Leave fullscreen"),
-    ("Window", "1", "1 / 2 / 3 / 4", "Window fits the video at 50, 100, 150 or 200 %"),
-    ("Window", "Ctrl+t", "Ctrl+T", "Keep the window above other windows, on or off"),
-    ("Window", "F3", "F3", "Open a file"),
-    ("Window", "F2", "F2", "Open a folder"),
-    ("Window", "Ctrl+v", "Ctrl+V", "Open the link or path in the clipboard"),
-    ("Window", "Ctrl+y", "Ctrl+Y", "Open the most recent file, folder or torrent again"),
-    ("Window", "F5", "F5", "Options panel"),
-    ("Window", "F6", "F6", "Playlist panel"),
-    ("Window", "TAB", "Tab", "Playback statistics"),
-    ("Window", "MBTN_RIGHT", "Right-click", "Menu"),
-];
 
 /// "1:30" or "1:02:03" or "90" as seconds.
 pub fn parse_clock(text: &str) -> Option<f64> {

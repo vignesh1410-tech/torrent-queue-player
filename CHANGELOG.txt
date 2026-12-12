@@ -1,6 +1,14 @@
 Torrent Queue Player - changes
 ==============================
 
+1.9.0 (2026-12-13)
+
+- Shortcut editor (Options, Keyboard shortcuts): every action with its keys. "Add key" takes the next key press. A key that another action has gives a warning with Replace and Cancel. Layouts "PotPlayer" (the one the app comes with) and "mpv default", with Undo. Changes are saved in data/input.conf and count after the bundled file, which is not changed. Without changes that file does not exist.
+- Appearance: light mode, and an accent colour from seven presets or a colour picker. Text and accent keep a contrast of 4.5:1 or more; a picked colour below that is made lighter or darker until it has it.
+- Media keys (play/pause, next, previous, stop) work while the window is in front. "Media keys in other programs too" is off at first.
+- Game controller (XInput) while the window is in front: A plays or pauses, bumpers previous and next, triggers, left stick and D-pad left and right seek 5 s, D-pad up and down change the volume. Can be switched off.
+- Keys that mpv could not take before (function keys with and without Ctrl, Alt or Shift, Insert, digits and signs with Ctrl or Alt) now reach it, so they can be bound.
+
 1.8.1 (2026-12-13)
 
 - A torrent behind another one in the playlist waits for its turn. Nothing of it downloads, not even its subtitle files, until playback comes within the episodes kept ahead. Its card and its episodes say "Waiting for its turn". "Download now" on an episode and "Download everything" start it earlier.

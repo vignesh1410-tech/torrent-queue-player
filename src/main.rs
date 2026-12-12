@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod keys;
+mod pad;
+mod theme;
 mod net;
 mod update;
 mod upnp;
@@ -22,27 +25,16 @@ const ROW_H: f32 = 56.0;
 const LEFT_W: f32 = 304.0;
 const RIGHT_W: f32 = 344.0;
 
-// palette
-const BG: Color32 = Color32::from_rgb(11, 12, 16);
-const CARD: Color32 = Color32::from_rgb(19, 21, 27);
-const CARD_HI: Color32 = Color32::from_rgb(27, 30, 38);
-const BORDER: Color32 = Color32::from_rgb(36, 38, 46);
-const WIDGET: Color32 = Color32::from_rgb(30, 33, 41);
-const WIDGET_HOVER: Color32 = Color32::from_rgb(42, 46, 56);
-const WELL: Color32 = Color32::from_rgb(8, 9, 12);
-const ACCENT: Color32 = Color32::from_rgb(255, 138, 61);
-const ON_ACCENT: Color32 = Color32::from_rgb(28, 16, 6);
-const TEXT: Color32 = Color32::from_rgb(232, 234, 240);
-const MUTED: Color32 = Color32::from_rgb(160, 165, 180);
-const HELP: Color32 = Color32::from_rgb(196, 200, 212);
-const TERT: Color32 = Color32::from_rgb(134, 139, 156);
-const BLUE: Color32 = Color32::from_rgb(110, 168, 255);
-/// Outlines of inactive controls (not text).
-const FAINT: Color32 = Color32::from_rgb(92, 97, 112);
-const HOVER: Color32 = Color32::from_rgb(28, 30, 37);
-const ACCENT_TINT: Color32 = Color32::from_rgb(38, 29, 24);
-const RED: Color32 = Color32::from_rgb(244, 104, 104);
-const GREEN: Color32 = Color32::from_rgb(110, 210, 140);
+// palette: the colours of the mode and accent in use (Options > Appearance)
+macro_rules! palette_fns {
+    ($($name:ident $field:ident),* $(,)?) => {
+        $(#[allow(non_snake_case)]
+        fn $name() -> Color32 {
+            theme::pal().$field
+        })*
+    };
+}
+palette_fns!(BG bg, CARD card, CARD_HI card_hi, BORDER border, WIDGET widget, WIDGET_HOVER widget_hover, WELL well, ACCENT accent, ON_ACCENT on_accent, FILL fill, TEXT text, MUTED muted, HELP help, TERT tert, BLUE blue, FAINT faint, HOVER hover, ACCENT_TINT accent_tint, RED red, GREEN green);
 
 const SEMIBOLD: &str = "semibold";
 /// Height of the help strip at the bottom of each side panel.
@@ -81,11 +73,11 @@ struct Link<'a>(&'a str);
 
 impl egui::Widget for Link<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
-        let galley = ui.painter().layout_no_wrap(self.0.to_string(), TextStyle::Small.resolve(ui.style()), TEXT);
+        let galley = ui.painter().layout_no_wrap(self.0.to_string(), TextStyle::Small.resolve(ui.style()), TEXT());
         let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
-        ui.painter().galley(rect.min, galley, TEXT);
+        ui.painter().galley(rect.min, galley, TEXT());
         if resp.hovered() {
-            ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, TEXT));
+            ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, TEXT()));
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         resp
@@ -98,14 +90,14 @@ fn hint_strip(ui: &mut egui::Ui, rect: egui::Rect) {
         // test runs: show a long text without a mouse
         text = std::env::var("TQP_TEST_HINT").unwrap_or_default();
     }
-    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, BORDER));
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, BORDER()));
     let inner = rect.shrink2(vec2(0.0, 6.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::LEFT)), |ui| {
         ui.set_clip_rect(rect);
         if text.is_empty() {
-            ui.label(RichText::new("Point at a control to see what it does.").small().color(TERT));
+            ui.label(RichText::new("Point at a control to see what it does.").small().color(TERT()));
         } else {
-            ui.add(egui::Label::new(RichText::new(text).small().color(HELP)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).small().color(HELP())).wrap());
         }
     });
 }
@@ -176,6 +168,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
+            let keys = keys::Keys::load(&paths.resource_dir, &paths.data_dir);
             let backend = backend::start(cc.egui_ctx.clone(), paths);
             // "Open with" and drag onto the exe: paths and links arrive as arguments
             let (mut files, mut links) = (Vec::new(), Vec::new());
@@ -204,6 +197,14 @@ fn main() -> eframe::Result {
                 open_skips: false,
                 every_edit: HashMap::new(),
                 updated_note: std::env::args().any(|a| a == "--updated"),
+                keys,
+                key_capture: None,
+                key_captured: None,
+                key_conflict: None,
+                key_filter: String::new(),
+                key_profile: keys::PROFILES[0].to_string(),
+                key_undo: None,
+                look: None,
                 search_words: String::new(),
                 search_site: 0,
                 site_new: (String::new(), String::new()),
@@ -282,57 +283,66 @@ fn apply_theme(ctx: &egui::Context) {
         sp.icon_width = 18.0;
         sp.combo_width = 150.0;
 
+    });
+    apply_colours(ctx, false, "");
+}
+
+/// Colours of every control, for the mode and the accent chosen in Options > Appearance.
+fn apply_colours(ctx: &egui::Context, light: bool, accent: &str) {
+    theme::set(theme::palette(light, theme::parse_hex(accent)));
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
+    ctx.all_styles_mut(|st| {
         let v = &mut st.visuals;
-        v.dark_mode = true;
-        v.panel_fill = BG;
-        v.window_fill = CARD;
-        v.window_stroke = Stroke::new(1.0, BORDER);
+        v.dark_mode = !light;
+        v.panel_fill = BG();
+        v.window_fill = CARD();
+        v.window_stroke = Stroke::new(1.0, BORDER());
         v.window_corner_radius = CornerRadius::same(10);
         v.menu_corner_radius = CornerRadius::same(10);
-        v.extreme_bg_color = WELL;
-        v.faint_bg_color = CARD_HI;
+        v.extreme_bg_color = WELL();
+        v.faint_bg_color = CARD_HI();
         v.override_text_color = None;
-        v.weak_text_color = Some(MUTED);
-        v.hyperlink_color = ACCENT;
-        v.error_fg_color = RED;
-        v.warn_fg_color = ACCENT;
+        v.weak_text_color = Some(MUTED());
+        v.hyperlink_color = ACCENT();
+        v.error_fg_color = RED();
+        v.warn_fg_color = ACCENT();
         v.slider_trailing_fill = true;
-        v.selection.bg_fill = ACCENT;
-        v.selection.stroke = Stroke::new(1.0, ON_ACCENT);
+        v.selection.bg_fill = FILL();
+        v.selection.stroke = Stroke::new(1.0, ON_ACCENT());
 
         let r = CornerRadius::same(8);
         let w = &mut v.widgets;
-        w.noninteractive.bg_fill = CARD;
-        w.noninteractive.weak_bg_fill = CARD;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.bg_fill = CARD();
+        w.noninteractive.weak_bg_fill = CARD();
+        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER());
+        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT());
         w.noninteractive.corner_radius = r;
 
-        w.inactive.bg_fill = WIDGET;
-        w.inactive.weak_bg_fill = WIDGET;
+        w.inactive.bg_fill = WIDGET();
+        w.inactive.weak_bg_fill = WIDGET();
         w.inactive.bg_stroke = Stroke::NONE;
-        w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.inactive.fg_stroke = Stroke::new(1.0, TEXT());
         w.inactive.corner_radius = r;
         w.inactive.expansion = 0.0;
 
-        w.hovered.bg_fill = WIDGET_HOVER;
-        w.hovered.weak_bg_fill = WIDGET_HOVER;
-        w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(70, 78, 96));
-        w.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        w.hovered.bg_fill = WIDGET_HOVER();
+        w.hovered.weak_bg_fill = WIDGET_HOVER();
+        w.hovered.bg_stroke = Stroke::new(1.0, theme::pal().hover_line);
+        w.hovered.fg_stroke = Stroke::new(1.5, theme::pal().strong);
         w.hovered.corner_radius = r;
         w.hovered.expansion = 0.0;
 
-        w.active.bg_fill = ACCENT;
-        w.active.weak_bg_fill = Color32::from_rgb(60, 66, 82);
-        w.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        w.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        w.active.bg_fill = ACCENT();
+        w.active.weak_bg_fill = theme::pal().pressed;
+        w.active.bg_stroke = Stroke::new(1.0, ACCENT());
+        w.active.fg_stroke = Stroke::new(1.5, theme::pal().strong);
         w.active.corner_radius = r;
         w.active.expansion = 0.0;
 
-        w.open.bg_fill = WIDGET_HOVER;
-        w.open.weak_bg_fill = WIDGET_HOVER;
-        w.open.bg_stroke = Stroke::new(1.0, BORDER);
-        w.open.fg_stroke = Stroke::new(1.0, TEXT);
+        w.open.bg_fill = WIDGET_HOVER();
+        w.open.weak_bg_fill = WIDGET_HOVER();
+        w.open.bg_stroke = Stroke::new(1.0, BORDER());
+        w.open.fg_stroke = Stroke::new(1.0, TEXT());
         w.open.corner_radius = r;
     });
 }
@@ -448,7 +458,7 @@ fn group_row(ui: &mut egui::Ui, v: &View, src: usize, season: Option<u32>, folde
     };
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(8), HOVER);
+        p.rect_filled(rect, CornerRadius::same(8), HOVER());
     }
     let indent = if season.is_some() { 14.0 } else { 0.0 };
     let x = rect.left() + 8.0 + indent;
@@ -459,19 +469,19 @@ fn group_row(ui: &mut egui::Ui, v: &View, src: usize, season: Option<u32>, folde
     } else {
         vec![c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)]
     };
-    p.add(egui::Shape::line(pts, Stroke::new(1.5, MUTED)));
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, MUTED())));
     let width = rect.right() - x - 26.0;
     let size = if season.is_some() { 12.5 } else { 13.5 };
-    let title = p.layout_no_wrap(name, FontId::new(size, FontFamily::Name(SEMIBOLD.into())), TEXT);
-    p.with_clip_rect(egui::Rect::from_min_size(egui::pos2(x + 16.0, rect.top()), vec2(width, ROW_H))).galley(egui::pos2(x + 16.0, rect.top() + 10.0), title, TEXT);
-    p.text(egui::pos2(x + 16.0, rect.top() + 31.0), egui::Align2::LEFT_TOP, info, FontId::new(11.5, FontFamily::Proportional), MUTED);
+    let title = p.layout_no_wrap(name, FontId::new(size, FontFamily::Name(SEMIBOLD.into())), TEXT());
+    p.with_clip_rect(egui::Rect::from_min_size(egui::pos2(x + 16.0, rect.top()), vec2(width, ROW_H))).galley(egui::pos2(x + 16.0, rect.top() + 10.0), title, TEXT());
+    p.text(egui::pos2(x + 16.0, rect.top() + 31.0), egui::Align2::LEFT_TOP, info, FontId::new(11.5, FontFamily::Proportional), MUTED());
     // progress line
     let track = egui::Rect::from_min_size(egui::pos2(x + 16.0, rect.bottom() - 6.0), vec2(width, 2.0));
-    p.rect_filled(track, CornerRadius::same(1), BORDER);
+    p.rect_filled(track, CornerRadius::same(1), BORDER());
     if total > 0 && watched > 0 {
         let mut done = track;
         done.set_width(width * watched as f32 / total as f32);
-        p.rect_filled(done, CornerRadius::same(1), TERT);
+        p.rect_filled(done, CornerRadius::same(1), TERT());
     }
     resp.on_hover_text("Click folds or unfolds these episodes. Time left counts the episodes not watched yet. An episode that was never opened counts with the mean length of the opened ones.")
         .clicked()
@@ -498,6 +508,19 @@ struct App {
     every_edit: HashMap<usize, (String, String)>,
     /// This run was started by the updater: say so once.
     updated_note: bool,
+    /// Bundled key bindings and the user's changes (Options > Keyboard shortcuts).
+    keys: keys::Keys,
+    /// The command that waits for a key press in the shortcut editor.
+    key_capture: Option<String>,
+    key_captured: Option<String>,
+    /// Key, command it was pressed for, label of the action that has the key now.
+    key_conflict: Option<(String, String, String)>,
+    key_filter: String,
+    key_profile: String,
+    /// The user's lines from before the last layout change.
+    key_undo: Option<Vec<(String, String)>>,
+    /// Light mode and accent the colours were last set for.
+    look: Option<(bool, String)>,
     search_words: String,
     search_site: usize,
     /// Name and address of the search site that is being added.
@@ -777,7 +800,12 @@ mod video {
     }
 }
 
-/// egui key events as mpv key names (for the `keypress` command).
+/// True for "F5", "Ctrl+F6": function keys act in text fields too and once per press.
+fn is_fkey(name: &str) -> bool {
+    name.rsplit('+').next().is_some_and(|b| b.len() >= 2 && b.starts_with('F') && b[1..].parse::<u8>().is_ok())
+}
+
+/// egui key events as mpv key names (for the `keypress` command and for the shortcut editor).
 fn mpv_keys(events: &[egui::Event]) -> Vec<String> {
     use egui::Key;
     let mut out = Vec::new();
@@ -797,8 +825,27 @@ fn mpv_keys(events: &[egui::Event]) -> Vec<String> {
                     }
                 }
             }
-            egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                let name = match key {
+            egui::Event::Key { key, pressed: true, modifiers, repeat, .. } => {
+                let fkey = is_fkey(key.name());
+                // letters, digits and signs with Ctrl or Alt arrive as keys, not as text
+                let typed: Option<String> = match key {
+                    Key::Minus => Some("-".into()),
+                    Key::Plus => Some("+".into()),
+                    Key::Equals => Some("=".into()),
+                    Key::Comma => Some(",".into()),
+                    Key::Period => Some(".".into()),
+                    Key::Slash => Some("/".into()),
+                    Key::Backslash => Some("\\".into()),
+                    Key::Semicolon => Some(";".into()),
+                    Key::OpenBracket => Some("[".into()),
+                    Key::CloseBracket => Some("]".into()),
+                    Key::Backtick => Some("`".into()),
+                    Key::Quote => Some("'".into()),
+                    k if k.name().len() == 1 && k.name().as_bytes()[0].is_ascii_alphabetic() => Some(if modifiers.shift { k.name().to_uppercase() } else { k.name().to_lowercase() }),
+                    k if k.name().len() == 1 && k.name().as_bytes()[0].is_ascii_digit() => Some(k.name().to_string()),
+                    _ => None,
+                };
+                let name: &str = match key {
                     Key::ArrowLeft => "LEFT",
                     Key::ArrowRight => "RIGHT",
                     Key::ArrowUp => "UP",
@@ -807,28 +854,21 @@ fn mpv_keys(events: &[egui::Event]) -> Vec<String> {
                     Key::Enter => "ENTER",
                     Key::Escape => "ESC",
                     Key::Delete => "DEL",
+                    Key::Insert => "INS",
                     Key::Tab => "TAB",
                     Key::Backspace => "BS",
                     Key::PageUp => "PGUP",
                     Key::PageDown => "PGDWN",
                     Key::Home => "HOME",
                     Key::End => "END",
-                    Key::F1 => "F1",
-                    Key::F4 => "F4",
-                    Key::F6 if modifiers.ctrl => "F6",
-                    // letters with Ctrl or Alt arrive as keys, not as text
-                    k if (modifiers.ctrl || modifiers.alt) && k.name().len() == 1 && k.name().as_bytes()[0].is_ascii_alphabetic() => {
-                        let mut name = String::new();
-                        if modifiers.ctrl {
-                            name += "Ctrl+";
+                    _ if fkey && *repeat => continue,
+                    k if fkey => k.name(),
+                    _ => {
+                        if let Some(c) = typed.filter(|_| modifiers.ctrl || modifiers.alt) {
+                            out.push(format!("{}{}{c}", if modifiers.ctrl { "Ctrl+" } else { "" }, if modifiers.alt { "Alt+" } else { "" }));
                         }
-                        if modifiers.alt {
-                            name += "Alt+";
-                        }
-                        out.push(name + &k.name().to_lowercase());
                         continue;
                     }
-                    _ => continue,
                 };
                 let mut k = String::new();
                 if modifiers.ctrl {
@@ -870,7 +910,7 @@ fn time_row(ui: &mut egui::Ui, label: &str, hint: &str, example: &str, text: &mu
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut edit = egui::TextEdit::singleline(text).hint_text(example).desired_width(110.0);
             if !valid {
-                edit = edit.text_color(RED);
+                edit = edit.text_color(RED());
             }
             ui.add(edit).tip(hint)
         })
@@ -972,15 +1012,15 @@ fn fmt_speed(bps: f64) -> String {
 // ---------- small building blocks ----------
 
 fn semibold(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).font(FontId::new(size, FontFamily::Name(SEMIBOLD.into()))).color(TEXT)
+    RichText::new(text).font(FontId::new(size, FontFamily::Name(SEMIBOLD.into()))).color(TEXT())
 }
 
 fn muted(text: impl Into<String>) -> RichText {
-    RichText::new(text).small().color(MUTED)
+    RichText::new(text).small().color(MUTED())
 }
 
 fn card_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text.to_uppercase()).size(12.0).color(TERT).extra_letter_spacing(1.0));
+    ui.label(RichText::new(text.to_uppercase()).size(12.0).color(TERT()).extra_letter_spacing(1.0));
 }
 
 #[derive(Clone, Copy)]
@@ -1062,9 +1102,9 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, size: egui::Vec2, active: bool, en
     if ui.is_rect_visible(rect) {
         let hot = enabled && resp.hovered();
         if hot || active {
-            ui.painter().rect_filled(rect, CornerRadius::same(8), if hot { WIDGET_HOVER } else { WIDGET });
+            ui.painter().rect_filled(rect, CornerRadius::same(8), if hot { WIDGET_HOVER() } else { WIDGET() });
         }
-        let fg = if active { ACCENT } else if hot { TEXT } else { MUTED };
+        let fg = if active { ACCENT() } else if hot { TEXT() } else { MUTED() };
         paint_icon(ui.painter(), rect.center(), icon, fg.gamma_multiply(if enabled { 1.0 } else { 0.35 }));
     }
     resp
@@ -1078,14 +1118,14 @@ fn season_row(ui: &mut egui::Ui, label: &str, state: Option<bool>, folded: bool)
     let b = egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), vec2(16.0, 16.0));
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(6), if resp.hovered() { WIDGET_HOVER } else { CARD_HI });
+        p.rect_filled(rect, CornerRadius::same(6), if resp.hovered() { WIDGET_HOVER() } else { CARD_HI() });
         match state {
             Some(false) => {
-                p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.5, TERT), egui::StrokeKind::Inside);
+                p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.5, TERT()), egui::StrokeKind::Inside);
             }
             _ => {
-                p.rect_filled(b, CornerRadius::same(4), ACCENT);
-                let tick = Stroke::new(2.0, ON_ACCENT);
+                p.rect_filled(b, CornerRadius::same(4), FILL());
+                let tick = Stroke::new(2.0, ON_ACCENT());
                 let c = b.center();
                 if state == Some(true) {
                     p.line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x - 1.0, c.y + 3.0)], tick);
@@ -1095,14 +1135,14 @@ fn season_row(ui: &mut egui::Ui, label: &str, state: Option<bool>, folded: bool)
                 }
             }
         }
-        p.text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), TEXT);
+        p.text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), TEXT());
         let c = egui::pos2(rect.right() - 14.0, rect.center().y);
         let arrow = if folded {
             vec![egui::pos2(c.x - 2.0, c.y - 4.5), egui::pos2(c.x + 3.0, c.y), egui::pos2(c.x - 2.0, c.y + 4.5)]
         } else {
             vec![egui::pos2(c.x - 4.5, c.y - 2.0), egui::pos2(c.x, c.y + 3.0), egui::pos2(c.x + 4.5, c.y - 2.0)]
         };
-        p.add(egui::Shape::line(arrow, Stroke::new(1.5, MUTED)));
+        p.add(egui::Shape::line(arrow, Stroke::new(1.5, MUTED())));
     }
     let on_box = resp.interact_pointer_pos().is_some_and(|pos| pos.x < rect.left() + 30.0);
     let clicked = resp.clicked();
@@ -1115,30 +1155,30 @@ fn choose_row(ui: &mut egui::Ui, f: &ChooseFile, on: bool) -> bool {
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(6), HOVER);
+            p.rect_filled(rect, CornerRadius::same(6), HOVER());
         }
         let b = egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), vec2(16.0, 16.0));
         if on {
-            p.rect_filled(b, CornerRadius::same(4), ACCENT);
+            p.rect_filled(b, CornerRadius::same(4), FILL());
             let c = b.center();
-            let tick = Stroke::new(2.0, ON_ACCENT);
+            let tick = Stroke::new(2.0, ON_ACCENT());
             p.line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x - 1.0, c.y + 3.0)], tick);
             p.line_segment([egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.5, c.y - 3.5)], tick);
         } else {
-            p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.5, TERT), egui::StrokeKind::Inside);
+            p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.5, TERT()), egui::StrokeKind::Inside);
         }
         let small = TextStyle::Small.resolve(ui.style());
         let body = TextStyle::Body.resolve(ui.style());
         let mut x = rect.left() + 32.0;
         if f.video {
             let n = types::ep_tag(f.season, f.number).or_else(|| f.number.map(|n| format!("E{n}"))).unwrap_or_else(|| "\u{2013}".into());
-            p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, n, small.clone(), MUTED);
+            p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, n, small.clone(), MUTED());
             x += if f.season.is_some() { 64.0 } else { 44.0 };
         }
         let size_w = 76.0;
         let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(rect.right() - size_w, rect.bottom()));
-        p.with_clip_rect(clip).text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, &f.name, body, if on { TEXT } else { MUTED });
-        p.text(egui::pos2(rect.right() - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, fmt_size(f.size), small, MUTED);
+        p.with_clip_rect(clip).text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, &f.name, body, if on { TEXT() } else { MUTED() });
+        p.text(egui::pos2(rect.right() - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, fmt_size(f.size), small, MUTED());
     }
     resp.on_hover_text(&f.name).clicked()
 }
@@ -1146,9 +1186,9 @@ fn choose_row(ui: &mut egui::Ui, f: &ChooseFile, on: bool) -> bool {
 /// Main action button: solid accent when it can be used, a grey outline when it cannot.
 fn primary(text: impl Into<String>, enabled: bool) -> egui::Button<'static> {
     if enabled {
-        egui::Button::new(RichText::new(text).color(ON_ACCENT)).fill(ACCENT)
+        egui::Button::new(RichText::new(text).color(ON_ACCENT())).fill(FILL())
     } else {
-        egui::Button::new(RichText::new(text).color(TERT)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FAINT))
+        egui::Button::new(RichText::new(text).color(TERT())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FAINT()))
     }
 }
 
@@ -1164,7 +1204,7 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 
 /// Sections of the options panel and of the playlist panel, in display order.
 const LEFT_SECTIONS: &[&str] =
-    &["Enhancement", "Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Networks", "History", "Keyboard shortcuts", "Windows", "About"];
+    &["Enhancement", "Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Networks", "History", "Appearance", "Keyboard shortcuts", "Windows", "About"];
 const RIGHT_SECTIONS: &[&str] = &["Add", "Search", "Speed limits", "Torrents", "Up next"];
 
 /// Section header with a chevron. A click folds or unfolds the section. Returns true when open.
@@ -1172,7 +1212,7 @@ fn section_header(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut egui::
     let mut open = COLLAPSED.with(|c| !c.borrow().iter().any(|t| t == title));
     ui.horizontal(|ui| {
         let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 28.0), egui::Sense::click());
-        let color = if resp.hovered() { TEXT } else { TERT };
+        let color = if resp.hovered() { TEXT() } else { TERT() };
         paint_icon(ui.painter(), egui::pos2(rect.left() + 6.0, rect.center().y), if open { Icon::ChevronDown } else { Icon::ChevronRight }, color);
         ui.painter().text(
             egui::pos2(rect.left() + 20.0, rect.center().y),
@@ -1252,13 +1292,13 @@ fn chips(ui: &mut egui::Ui, salt: &str, columns: usize, options: &[(&str, &str)]
         }
         let on = value.as_str() == *val;
         let (fill, color) = if why.is_some() && !on {
-            (WIDGET, FAINT)
+            (WIDGET(), FAINT())
         } else if on {
-            (ACCENT, ON_ACCENT)
+            (FILL(), ON_ACCENT())
         } else if resp.hovered() {
-            (WIDGET_HOVER, TEXT)
+            (WIDGET_HOVER(), TEXT())
         } else {
-            (WIDGET, MUTED)
+            (WIDGET(), MUTED())
         };
         ui.painter().rect_filled(r, CornerRadius::same(7), fill);
         let font = if on { FontId::new(12.5, FontFamily::Name(SEMIBOLD.into())) } else { FontId::new(12.5, FontFamily::Proportional) };
@@ -1268,14 +1308,14 @@ fn chips(ui: &mut egui::Ui, salt: &str, columns: usize, options: &[(&str, &str)]
 
 fn divider(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER());
 }
 
 const LABEL_W: f32 = 112.0;
 
 fn label_cell(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(LABEL_W, 26.0), egui::Sense::hover());
-    let color = if ui.is_enabled() { TEXT } else { TERT };
+    let color = if ui.is_enabled() { TEXT() } else { TERT() };
     ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), color);
     resp
 }
@@ -1316,14 +1356,14 @@ fn slider_row<N: egui::emath::Numeric>(
     }
     let p = ui.painter();
     let fade = if enabled { 1.0 } else { 0.4 };
-    p.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), if enabled { TEXT } else { TERT });
-    p.rect_filled(track, CornerRadius::same(2), WIDGET_HOVER);
+    p.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), if enabled { TEXT() } else { TERT() });
+    p.rect_filled(track, CornerRadius::same(2), WIDGET_HOVER());
     let t = (((v - lo) / (hi - lo)) as f32).clamp(0.0, 1.0);
     let x = track.left() + track.width() * t;
     // a range around zero fills from the zero mark, so 0 shows no fill
     let from = if lo < 0.0 && hi > 0.0 {
         let zero = track.left() + track.width() * ((0.0 - lo) / (hi - lo)) as f32;
-        p.rect_filled(egui::Rect::from_center_size(egui::pos2(zero, cy), vec2(1.5, 9.0)), CornerRadius::ZERO, FAINT);
+        p.rect_filled(egui::Rect::from_center_size(egui::pos2(zero, cy), vec2(1.5, 9.0)), CornerRadius::ZERO, FAINT());
         zero
     } else {
         track.left()
@@ -1331,16 +1371,16 @@ fn slider_row<N: egui::emath::Numeric>(
     p.rect_filled(
         egui::Rect::from_min_max(egui::pos2(from.min(x), track.min.y), egui::pos2(from.max(x), track.max.y)),
         CornerRadius::same(2),
-        ACCENT.gamma_multiply(fade),
+        ACCENT().gamma_multiply(fade),
     );
     let hot = enabled && (resp.hovered() || resp.dragged());
-    p.circle_filled(egui::pos2(x, cy), if hot { 6.5 } else { 5.5 }, Color32::WHITE.gamma_multiply(if enabled { 1.0 } else { 0.45 }));
+    p.circle_filled(egui::pos2(x, cy), if hot { 6.5 } else { 5.5 }, theme::pal().knob.gamma_multiply(if enabled { 1.0 } else { 0.45 }));
     p.text(
         rect.right_center(),
         egui::Align2::RIGHT_CENTER,
         format!("{v:.decimals$}{suffix}"),
         TextStyle::Small.resolve(ui.style()),
-        if enabled { MUTED } else { TERT },
+        if enabled { MUTED() } else { TERT() },
     );
 }
 
@@ -1353,11 +1393,11 @@ fn toggle_row(ui: &mut egui::Ui, on: &mut bool, label: &str, hint: &str) {
     }
     let t = ui.ctx().animate_bool_with_time(ui.scope_id().with(("switch", label)), *on, 0.12);
     let p = ui.painter();
-    p.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), if enabled { TEXT } else { TERT });
+    p.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), if enabled { TEXT() } else { TERT() });
     let sw = egui::Rect::from_min_size(egui::pos2(rect.right() - 34.0, rect.center().y - 9.0), vec2(34.0, 18.0));
-    let off = if resp.hovered() { Color32::from_rgb(58, 62, 74) } else { WIDGET_HOVER };
+    let off = if resp.hovered() { theme::pal().switch_off_hover } else { theme::pal().switch_off };
     let mix = |a: u8, b: u8| egui::lerp(a as f32..=b as f32, t) as u8;
-    let fill = Color32::from_rgb(mix(off.r(), ACCENT.r()), mix(off.g(), ACCENT.g()), mix(off.b(), ACCENT.b()));
+    let fill = Color32::from_rgb(mix(off.r(), FILL().r()), mix(off.g(), FILL().g()), mix(off.b(), FILL().b()));
     p.rect_filled(sw, CornerRadius::same(9), fill.gamma_multiply(if enabled { 1.0 } else { 0.4 }));
     p.circle_filled(egui::pos2(egui::lerp(sw.left() + 9.0..=sw.right() - 9.0, t), sw.center().y), 6.5, Color32::WHITE);
     if !hint.is_empty() {
@@ -1520,7 +1560,7 @@ impl App {
         let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() - 120.0).max(0.0) / 2.0);
-            ui.label(RichText::new("The playlist has ended").size(18.0).color(TEXT));
+            ui.label(RichText::new("The playlist has ended").size(18.0).color(TEXT()));
             ui.add_space(6.0);
             ui.label(muted(format!("{what} in {} s.", left.as_secs() + 1)));
             ui.add_space(14.0);
@@ -1540,7 +1580,7 @@ impl App {
     /// "Go to time": a small field. Enter goes there, Esc closes it.
     fn jump_field(&mut self, ui: &mut egui::Ui, v: &View) {
         let Some(text) = self.jump.as_mut() else { return };
-        ui.label(RichText::new("Go to time").color(TEXT));
+        ui.label(RichText::new("Go to time").color(TEXT()));
         let id = egui::Id::unique("jump_input");
         let r = ui.add(egui::TextEdit::singleline(text).id(id).hint_text("mm:ss or h:mm:ss").desired_width(120.0));
         if !r.has_focus() && !r.lost_focus() {
@@ -1559,7 +1599,7 @@ impl App {
             }
         }
         if !text.trim().is_empty() && target.is_none() {
-            ui.label(RichText::new("not a time").small().color(RED));
+            ui.label(RichText::new("not a time").small().color(RED()));
         } else if v.duration > 0.0 {
             ui.label(muted(format!("of {}", types::fmt_clock(v.duration))));
         }
@@ -1597,18 +1637,18 @@ impl App {
                     ui.add_space(8.0);
                 };
                 let up = if v.uploaded > 0 { format!("{} ({})", fmt_speed(v.up_bps), fmt_size(v.uploaded)) } else { fmt_speed(v.up_bps) };
-                stat(ui, Icon::Up, up, TERT);
-                stat(ui, Icon::Down, fmt_speed(v.down_bps), if v.down_bps > 1.0 { GREEN } else { TERT });
+                stat(ui, Icon::Up, up, TERT());
+                stat(ui, Icon::Down, fmt_speed(v.down_bps), if v.down_bps > 1.0 { GREEN() } else { TERT() });
                 if !v.limit_set.is_empty() {
-                    ui.label(RichText::new(v.limit_set.as_str()).small().color(TERT)).tip("Speed limits follow the time of day. Change them in the playlist panel under Speed limits.");
+                    ui.label(RichText::new(v.limit_set.as_str()).small().color(TERT())).tip("Speed limits follow the time of day. Change them in the playlist panel under Speed limits.");
                     ui.add_space(8.0);
                 }
                 if let Some(free) = v.free {
                     let gb = free as f64 / 1e9;
-                    ui.label(RichText::new(format!("{gb:.1} GB free")).small().color(if gb < 5.0 { RED } else { TERT }));
+                    ui.label(RichText::new(format!("{gb:.1} GB free")).small().color(if gb < 5.0 { RED() } else { TERT() }));
                 }
                 if v.disk_used > 0 && bar.width() >= 1000.0 {
-                    ui.label(RichText::new(format!("{} used  \u{00B7}", fmt_size(v.disk_used))).small().color(TERT))
+                    ui.label(RichText::new(format!("{} used  \u{00B7}", fmt_size(v.disk_used))).small().color(TERT()))
                         .tip("Disk space that all torrents take now. Parts of files that are not downloaded do not count.");
                 }
                 mid.max.x = ui.min_rect().left() - 16.0;
@@ -1627,7 +1667,7 @@ impl App {
         } else if !hint.is_empty() {
             let rect = centre((bar.width() - 640.0).max(160.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)), |ui| {
-                ui.add(egui::Label::new(RichText::new(hint).color(HELP)).truncate());
+                ui.add(egui::Label::new(RichText::new(hint).color(HELP())).truncate());
             });
         } else if let Some(e) = v.playing.and_then(|id| v.episodes.iter().find(|e| e.id == id)) {
             let status = if !v.started {
@@ -1650,27 +1690,27 @@ impl App {
             let fmt = |color: Color32| egui::TextFormat { font_id: FontId::new(13.5, FontFamily::Proportional), color, ..Default::default() };
             if !status.is_empty() {
                 // accent only for the active state; "Paused" is neutral
-                job.append(&format!("{status}   "), 0.0, fmt(if status == "Paused" { MUTED } else { ACCENT }));
+                job.append(&format!("{status}   "), 0.0, fmt(if status == "Paused" { MUTED() } else { ACCENT() }));
             }
-            job.append(&name, 0.0, fmt(TEXT));
+            job.append(&name, 0.0, fmt(TEXT()));
             if !v.play_estimate.is_empty() {
-                job.append(&format!("   {}", v.play_estimate), 0.0, fmt(MUTED));
+                job.append(&format!("   {}", v.play_estimate), 0.0, fmt(MUTED()));
             }
             if !v.sleep_note.is_empty() {
-                job.append(&format!("   {}", v.sleep_note), 0.0, fmt(MUTED));
+                job.append(&format!("   {}", v.sleep_note), 0.0, fmt(MUTED()));
             }
             let rect = centre((bar.width() - 640.0).max(160.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)), |ui| {
                 ui.add(egui::Label::new(job).truncate());
             });
         }
-        ui.painter().hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, BORDER));
+        ui.painter().hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, BORDER()));
     }
 
     /// One line under the header: a newer version, the progress of an update, or its result.
     fn update_bar(&mut self, ui: &mut egui::Ui, v: &View) {
         let u = &v.update;
-        egui::Frame::new().fill(CARD_HI).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(CARD_HI()).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1709,7 +1749,7 @@ impl App {
                         }
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(TEXT)).truncate());
+                        ui.add(egui::Label::new(RichText::new(text).color(TEXT())).truncate());
                     });
                 });
             });
@@ -1734,14 +1774,14 @@ impl App {
             return;
         }
         egui::Frame::new()
-            .fill(Color32::from_rgb(52, 26, 28))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(110, 50, 52)))
+            .fill(theme::pal().err_bg)
+            .stroke(Stroke::new(1.0, theme::pal().err_line))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for l in lines {
-                    ui.label(RichText::new(l).color(Color32::from_rgb(255, 190, 186)));
+                    ui.label(RichText::new(l).color(theme::pal().err_text));
                 }
             });
     }
@@ -1766,7 +1806,7 @@ impl App {
         let mut open_file = false;
         Self::center_column(ui, |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), egui::Sense::hover());
-            let tint = if can { ACCENT } else { TERT };
+            let tint = if can { ACCENT() } else { TERT() };
             ui.painter().circle_stroke(r.center(), 34.0, Stroke::new(1.5, tint));
             let c = r.center();
             ui.painter().add(egui::Shape::convex_polygon(
@@ -1784,7 +1824,7 @@ impl App {
                         _ => "Next episode".to_string(),
                     };
                     ui.label(semibold(title, 20.0));
-                    ui.add(egui::Label::new(RichText::new(e.name.as_str()).color(MUTED)).truncate());
+                    ui.add(egui::Label::new(RichText::new(e.name.as_str()).color(MUTED())).truncate());
                     let mut info = match e.state {
                         EpState::Ready => "Downloaded".to_string(),
                         EpState::Downloading => format!("{:.0}% downloaded. Plays while the rest downloads.", e.progress * 100.0),
@@ -1795,14 +1835,14 @@ impl App {
                     }
                     ui.label(muted(info));
                     ui.add_space(8.0);
-                    let btn = egui::Button::new(semibold("Play", 15.0).color(ON_ACCENT)).fill(ACCENT).min_size(vec2(200.0, 40.0));
+                    let btn = egui::Button::new(semibold("Play", 15.0).color(ON_ACCENT())).fill(FILL()).min_size(vec2(200.0, 40.0));
                     play = ui.add_enabled(can, btn).clicked();
                 }
                 None => {
                     ui.label(semibold("Nothing in the playlist yet", 20.0));
                     ui.label(muted("Copy a magnet link, then press the button. One episode plays and the next ones download."));
                     ui.add_space(8.0);
-                    let btn = egui::Button::new(semibold("Paste from clipboard", 15.0).color(ON_ACCENT)).fill(ACCENT).min_size(vec2(200.0, 40.0));
+                    let btn = egui::Button::new(semibold("Paste from clipboard", 15.0).color(ON_ACCENT())).fill(FILL()).min_size(vec2(200.0, 40.0));
                     paste = ui.add(btn).clicked();
                     ui.add_space(6.0);
                     open_file = ui.add(Link("Open a video file\u{2026}")).tip("Plays videos that are already on this computer. They are never deleted. Key: F3.").clicked();
@@ -1827,18 +1867,18 @@ impl App {
         let ep = v.episodes.iter().find(|e| e.id == id);
         let mut stop = false;
         Self::center_column(ui, |ui| {
-            ui.add(egui::Spinner::new().size(36.0).color(ACCENT));
+            ui.add(egui::Spinner::new().size(36.0).color(ACCENT()));
             ui.add_space(8.0);
             card_title(ui, "Starting stream");
             ui.label(semibold("Buffering", 20.0));
             if let Some(e) = ep {
-                ui.add(egui::Label::new(RichText::new(e.name.as_str()).color(MUTED)).truncate());
+                ui.add(egui::Label::new(RichText::new(e.name.as_str()).color(MUTED())).truncate());
                 ui.add_space(4.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(320.0), 3.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(2), WIDGET_HOVER);
+                ui.painter().rect_filled(rect, CornerRadius::same(2), WIDGET_HOVER());
                 let mut fill = rect;
                 fill.set_width((rect.width() * e.progress.clamp(0.0, 1.0)).max(3.0));
-                ui.painter().rect_filled(fill, CornerRadius::same(2), ACCENT);
+                ui.painter().rect_filled(fill, CornerRadius::same(2), ACCENT());
                 let mut info = format!(
                     "{} of {} ({:.0}%)  \u{00B7}  {} peers  \u{00B7}  {}",
                     fmt_size(e.downloaded),
@@ -1879,8 +1919,8 @@ impl App {
         let outer = ui.max_rect();
         let size = vec2((outer.width() - 32.0).clamp(240.0, 680.0), (outer.height() - 32.0).clamp(200.0, 660.0));
         let frame = egui::Rect::from_center_size(outer.center(), size);
-        ui.painter().rect_filled(frame, CornerRadius::same(12), CARD);
-        ui.painter().rect_stroke(frame, CornerRadius::same(12), Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(frame, CornerRadius::same(12), CARD());
+        ui.painter().rect_stroke(frame, CornerRadius::same(12), Stroke::new(1.0, BORDER()), egui::StrokeKind::Inside);
         let mut done: Option<Cmd> = None;
         let builder = egui::UiBuilder::new().max_rect(frame.shrink(16.0)).layout(Layout::top_down(Align::LEFT));
         ui.scope_builder(builder, |ui| {
@@ -1892,12 +1932,12 @@ impl App {
             if !c.ready {
                 match &c.error {
                     Some(err) => {
-                        ui.label(RichText::new(err.as_str()).color(RED));
+                        ui.label(RichText::new(err.as_str()).color(RED()));
                     }
                     None => {
                         ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
-                            ui.label(RichText::new("Fetching torrent info\u{2026}").color(MUTED));
+                            ui.add(egui::Spinner::new().size(18.0).color(ACCENT()));
+                            ui.label(RichText::new("Fetching torrent info\u{2026}").color(MUTED()));
                         });
                         ui.label(muted("Nothing downloads until you choose the files."));
                     }
@@ -1915,7 +1955,7 @@ impl App {
             if let Some(free) = v.free {
                 info += &format!("  \u{00B7}  {} free", fmt_size(free));
             }
-            ui.label(RichText::new(info).small().color(MUTED));
+            ui.label(RichText::new(info).small().color(MUTED()));
             // what is on disk at one time: the episode that plays and the next ones, largest case
             let kept = self.settings.prefetch + 1;
             let sizes: Vec<u64> = c.files.iter().filter(|f| f.video && st.checked.contains(&f.file_id)).map(|f| f.size).collect();
@@ -1928,7 +1968,7 @@ impl App {
                 } else {
                     format!("{} in total. {kept} episodes download ahead (about {}). Watched episodes stay on disk, because \"Delete after watching\" is off.", fmt_size(chosen), fmt_size(at_once))
                 };
-                ui.add(egui::Label::new(RichText::new(note).small().color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(note).small().color(MUTED())).wrap());
             }
             if let Some(room) = room.filter(|room| at_once > *room) {
                 let text = format!(
@@ -1937,7 +1977,7 @@ impl App {
                     fmt_size(room),
                     self.settings.min_free_gb
                 );
-                ui.add(egui::Label::new(RichText::new(text).small().color(RED)).wrap());
+                ui.add(egui::Label::new(RichText::new(text).small().color(RED())).wrap());
             }
 
             let needle = st.filter.trim().to_lowercase();
@@ -2253,7 +2293,7 @@ impl App {
                     *new = (String::new(), String::new());
                 }
                 if !ok && !new.1.trim().is_empty() {
-                    ui.label(RichText::new("The address must start with https:// or http:// and hold %s.").small().color(RED));
+                    ui.label(RichText::new("The address must start with https:// or http:// and hold %s.").small().color(RED()));
                 }
             });
         });
@@ -2272,10 +2312,10 @@ impl App {
                 self.send(Cmd::PauseAll(!v.all_paused));
             }
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), egui::Sense::hover());
-            paint_icon(ui.painter(), r.center(), Icon::Down, MUTED);
+            paint_icon(ui.painter(), r.center(), Icon::Down, MUTED());
             ui.add(limit(&mut self.settings.down_limit_kbps)).tip("Download speed limit in KB/s. Drag or type. 0 means no limit. A limit below 16 KB/s is raised to 16 KB/s.");
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), egui::Sense::hover());
-            paint_icon(ui.painter(), r.center(), Icon::Up, MUTED);
+            paint_icon(ui.painter(), r.center(), Icon::Up, MUTED());
             ui.add(limit(&mut self.settings.up_limit_kbps)).tip("Upload speed limit in KB/s. Drag or type. 0 means no limit. A limit below 16 KB/s is raised to 16 KB/s.");
         });
         let s = &mut self.settings;
@@ -2287,7 +2327,7 @@ impl App {
                 let field = |ui: &mut egui::Ui, text: &mut String, example: &str, tip: &str| {
                     let mut edit = egui::TextEdit::singleline(text).hint_text(example).desired_width(40.0).margin(Margin::symmetric(4, 2));
                     if !ok {
-                        edit = edit.text_color(RED);
+                        edit = edit.text_color(RED());
                     }
                     ui.add(edit).tip(tip);
                 };
@@ -2296,14 +2336,14 @@ impl App {
                 ui.label(muted("to"));
                 field(ui, &mut s.day_start, "07:00", "Time at which the limits above apply again, for example 07:00.");
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), egui::Sense::hover());
-                paint_icon(ui.painter(), r.center(), Icon::Down, MUTED);
+                paint_icon(ui.painter(), r.center(), Icon::Down, MUTED());
                 ui.add(limit(&mut s.night_down_kbps)).tip("Download speed limit at night in KB/s. 0 means no limit.");
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), egui::Sense::hover());
-                paint_icon(ui.painter(), r.center(), Icon::Up, MUTED);
+                paint_icon(ui.painter(), r.center(), Icon::Up, MUTED());
                 ui.add(limit(&mut s.night_up_kbps)).tip("Upload speed limit at night in KB/s. 0 means no limit.");
             });
             if !ok {
-                ui.label(RichText::new("Write two different times like 23:00 and 07:00. Until then the limits above apply.").small().color(RED));
+                ui.label(RichText::new("Write two different times like 23:00 and 07:00. Until then the limits above apply.").small().color(RED()));
             } else if !v.limit_set.is_empty() {
                 ui.label(muted(format!("In use now: {}.", v.limit_set.to_lowercase())));
             }
@@ -2386,7 +2426,7 @@ impl App {
             };
             let mut op: Option<BulkOp> = None;
             let mut clear = false;
-            egui::Frame::new().fill(CARD_HI).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+            egui::Frame::new().fill(CARD_HI()).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 2.0);
@@ -2394,25 +2434,25 @@ impl App {
                     let link = |ui: &mut egui::Ui, text: &str, color: Color32, tip: &str| {
                         ui.add(egui::Button::new(RichText::new(text).small().color(color)).frame(false)).tip(tip).clicked()
                     };
-                    if link(ui, "Remove", RED, "Takes these episodes off the playlist and deletes their data. Add them back with Files.") {
+                    if link(ui, "Remove", RED(), "Takes these episodes off the playlist and deletes their data. Add them back with Files.") {
                         op = Some(BulkOp::Remove);
                     }
-                    if link(ui, "Mark watched", TEXT, "Marks these episodes as watched without playing them. With Delete after watching on, their data is deleted.") {
+                    if link(ui, "Mark watched", TEXT(), "Marks these episodes as watched without playing them. With Delete after watching on, their data is deleted.") {
                         op = Some(BulkOp::Skip);
                     }
-                    if link(ui, "Download now", TEXT, "Starts downloading these episodes now, ahead of their place in the playlist.") {
+                    if link(ui, "Download now", TEXT(), "Starts downloading these episodes now, ahead of their place in the playlist.") {
                         op = Some(BulkOp::DownloadNow);
                     }
-                    if link(ui, "Pause", MUTED, "Pauses the download of these episodes.") {
+                    if link(ui, "Pause", MUTED(), "Pauses the download of these episodes.") {
                         op = Some(BulkOp::Pause);
                     }
-                    if link(ui, "Resume", MUTED, "Resumes the download of these episodes.") {
+                    if link(ui, "Resume", MUTED(), "Resumes the download of these episodes.") {
                         op = Some(BulkOp::Resume);
                     }
-                    if link(ui, "Delete data", MUTED, "Deletes what was downloaded. The episodes stay in the playlist.") {
+                    if link(ui, "Delete data", MUTED(), "Deletes what was downloaded. The episodes stay in the playlist.") {
                         op = Some(BulkOp::DeleteData);
                     }
-                    clear = link(ui, "Clear", TERT, "Clears the selection. Esc does the same.");
+                    clear = link(ui, "Clear", TERT(), "Clears the selection. Esc does the same.");
                 });
             });
             if let Some(op) = op {
@@ -2571,27 +2611,27 @@ impl App {
         let playing = matches!(e.state, EpState::Playing | EpState::Streaming);
         let dim = matches!(e.state, EpState::Watched | EpState::Skipped);
         if mark == Some(true) {
-            p.rect_filled(rect, CornerRadius::same(8), CARD_HI);
+            p.rect_filled(rect, CornerRadius::same(8), CARD_HI());
         }
         if playing {
-            p.rect_filled(rect, CornerRadius::same(8), ACCENT_TINT);
+            p.rect_filled(rect, CornerRadius::same(8), ACCENT_TINT());
             let bar = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 12.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 12.0));
-            p.rect_filled(bar, CornerRadius::same(2), ACCENT);
+            p.rect_filled(bar, CornerRadius::same(2), ACCENT());
         } else if hot && mark != Some(true) {
-            p.rect_filled(rect, CornerRadius::same(8), HOVER);
+            p.rect_filled(rect, CornerRadius::same(8), HOVER());
         }
 
         // tick box while selecting or pointing; else the episode number, or a small check once watched
         let nc = egui::pos2(rect.left() + 26.0, rect.center().y);
         if mark == Some(true) {
-            p.rect_filled(tick, CornerRadius::same(4), ACCENT);
-            let s = Stroke::new(2.0, ON_ACCENT);
+            p.rect_filled(tick, CornerRadius::same(4), FILL());
+            let s = Stroke::new(2.0, ON_ACCENT());
             p.line_segment([egui::pos2(nc.x - 4.0, nc.y), egui::pos2(nc.x - 1.0, nc.y + 3.0)], s);
             p.line_segment([egui::pos2(nc.x - 1.0, nc.y + 3.0), egui::pos2(nc.x + 4.5, nc.y - 3.5)], s);
         } else if mark.is_some() || hot {
-            p.rect_stroke(tick, CornerRadius::same(4), Stroke::new(1.5, TERT), egui::StrokeKind::Inside);
+            p.rect_stroke(tick, CornerRadius::same(4), Stroke::new(1.5, TERT()), egui::StrokeKind::Inside);
         } else if e.state == EpState::Watched {
-            paint_icon(&p, nc, Icon::Check, TERT);
+            paint_icon(&p, nc, Icon::Check, TERT());
         } else {
             p.text(
                 nc,
@@ -2599,7 +2639,7 @@ impl App {
                 types::ep_tag(e.season, e.number).or_else(|| e.number.map(|n| n.to_string())).unwrap_or_else(|| "\u{2022}".into()),
                 // "S2 E1" has to fit where one number stands
                 FontId::new(if e.season.is_some_and(|s| s > 0) { 9.5 } else { 12.5 }, FontFamily::Monospace),
-                if playing { ACCENT } else { TERT },
+                if playing { ACCENT() } else { TERT() },
             );
         }
 
@@ -2609,9 +2649,9 @@ impl App {
                 egui::pos2(rect.left() + 50.0, rect.bottom() - 3.0),
                 egui::pos2(rect.right() - 10.0, rect.bottom() - 1.0),
             );
-            p.rect_filled(line, CornerRadius::same(1), WIDGET_HOVER);
+            p.rect_filled(line, CornerRadius::same(1), WIDGET_HOVER());
             line.set_width(line.width() * e.progress.clamp(0.0, 1.0));
-            p.rect_filled(line, CornerRadius::same(1), if e.state == EpState::Paused { TERT } else { ACCENT });
+            p.rect_filled(line, CornerRadius::same(1), if e.state == EpState::Paused { TERT() } else { ACCENT() });
         }
 
         let inner = egui::Rect::from_min_max(
@@ -2635,7 +2675,7 @@ impl App {
             }
             ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let mut name = RichText::new(e.name.as_str()).color(if dim { TERT } else { TEXT });
+                let mut name = RichText::new(e.name.as_str()).color(if dim { TERT() } else { TEXT() });
                 if e.state == EpState::Skipped {
                     name = name.strikethrough();
                 }
@@ -2644,16 +2684,16 @@ impl App {
                 // never "100%" while a piece is missing
                 let pct = if e.progress < 1.0 { (e.progress * 100.0).floor().min(99.0) } else { 100.0 };
                 let (size, state, color) = match e.state {
-                    EpState::Watched => (fmt_size(e.size), "watched".to_string(), TERT),
-                    EpState::Skipped => (fmt_size(e.size), "filler".to_string(), TERT),
-                    EpState::Playing => (fmt_size(e.size), "playing".to_string(), ACCENT),
-                    EpState::Streaming => (part, format!("streaming {pct:.0}%"), ACCENT),
-                    EpState::Ready if e.local => (fmt_size(e.size), "local".to_string(), MUTED),
-                    EpState::Downloading => (part, format!("downloading {pct:.0}%"), BLUE),
-                    EpState::Ready => (fmt_size(e.size), "ready".to_string(), GREEN),
-                    EpState::Paused => (part, "paused".to_string(), TERT),
-                    EpState::Queued => (fmt_size(e.size), "queued".to_string(), TERT),
-                    EpState::Waiting => (fmt_size(e.size), "waiting for its turn".to_string(), TERT),
+                    EpState::Watched => (fmt_size(e.size), "watched".to_string(), TERT()),
+                    EpState::Skipped => (fmt_size(e.size), "filler".to_string(), TERT()),
+                    EpState::Playing => (fmt_size(e.size), "playing".to_string(), ACCENT()),
+                    EpState::Streaming => (part, format!("streaming {pct:.0}%"), ACCENT()),
+                    EpState::Ready if e.local => (fmt_size(e.size), "local".to_string(), MUTED()),
+                    EpState::Downloading => (part, format!("downloading {pct:.0}%"), BLUE()),
+                    EpState::Ready => (fmt_size(e.size), "ready".to_string(), GREEN()),
+                    EpState::Paused => (part, "paused".to_string(), TERT()),
+                    EpState::Queued => (fmt_size(e.size), "queued".to_string(), TERT()),
+                    EpState::Waiting => (fmt_size(e.size), "waiting for its turn".to_string(), TERT()),
                 };
                 let mut line = state;
                 if let Some((_, secs)) = eta.filter(|x| x.0 == id) {
@@ -2664,7 +2704,7 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new(size).small().color(TERT));
+                    ui.label(RichText::new(size).small().color(TERT()));
                     let (dot, _) = ui.allocate_exact_size(vec2(8.0, 12.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 3.0, color);
                     ui.add(egui::Label::new(RichText::new(line).small().color(color)).truncate());
@@ -2712,7 +2752,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.menu_button(RichText::new("...").color(MUTED), |ui| {
+                            ui.menu_button(RichText::new("...").color(MUTED()), |ui| {
                                 if !s.local && s.ready && ui.button("Files").tip("Choose which files of this torrent are in the playlist.").clicked() {
                                     choose = Some(s.id);
                                     ui.close();
@@ -2733,7 +2773,7 @@ impl App {
                                 } else {
                                     "Removes this torrent from the playlist and deletes its downloaded data. Asks first when there is data to delete."
                                 };
-                                if ui.button(RichText::new("Remove").color(RED)).tip(tip).clicked() {
+                                if ui.button(RichText::new("Remove").color(RED())).tip(tip).clicked() {
                                     if !s.local && s.disk > 0 {
                                         *confirm_remove = Some(s.id);
                                     } else {
@@ -2758,25 +2798,25 @@ impl App {
                                 } else {
                                     format!("{:.0}%", s.progress * 100.0)
                                 };
-                                let r = ui.label(RichText::new(stat).small().color(TERT));
+                                let r = ui.label(RichText::new(stat).small().color(TERT()));
                                 if s.waiting {
                                     r.tip("Nothing of this torrent downloads yet. It starts when playback comes within the episodes kept ahead (Options, Downloads). \"Download now\" on an episode, or \"Download everything\", starts it earlier.");
                                 }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let color = if s.error.is_some() {
-                                    RED
+                                    RED()
                                 } else if s.local || s.paused || s.waiting {
-                                    TERT
+                                    TERT()
                                 } else if s.down_bps > 1.0 {
-                                    GREEN
+                                    GREEN()
                                 } else {
-                                    MUTED
+                                    MUTED()
                                 };
                                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 12.0), egui::Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 3.0, color);
                                 let r = ui
-                                    .add(egui::Label::new(RichText::new(name).color(TEXT)).truncate().sense(egui::Sense::click()))
+                                    .add(egui::Label::new(RichText::new(name).color(TEXT())).truncate().sense(egui::Sense::click()))
                                     .tip("Click to show or hide the details of this torrent: filler episodes, intro and outro skipping.");
                                 if r.clicked() {
                                     if open {
@@ -2789,9 +2829,9 @@ impl App {
                         });
                     });
                     if *confirm_remove == Some(s.id) {
-                        ui.add(egui::Label::new(RichText::new(format!("Remove this torrent and delete {:.2} GB of downloaded data? The data cannot be brought back.", s.disk as f64 / 1e9)).small().color(TEXT)).wrap());
+                        ui.add(egui::Label::new(RichText::new(format!("Remove this torrent and delete {:.2} GB of downloaded data? The data cannot be brought back.", s.disk as f64 / 1e9)).small().color(TEXT())).wrap());
                         ui.horizontal(|ui| {
-                            if ui.button(RichText::new("Delete").color(RED)).clicked() {
+                            if ui.button(RichText::new("Delete").color(RED())).clicked() {
                                 remove = Some(s.id);
                                 *confirm_remove = None;
                             }
@@ -2834,7 +2874,7 @@ impl App {
                         ui.add(egui::Label::new(muted(info)).truncate());
                     }
                     if let Some(err) = &s.error {
-                        ui.label(RichText::new(err.as_str()).small().color(RED));
+                        ui.label(RichText::new(err.as_str()).small().color(RED()));
                     }
                     let hint = "Episode numbers or ranges that are filler, for example 26, 97, 101-106. They are not downloaded and not played. In a torrent with seasons write S2:5-7, S3:1. A plain number there counts from the first episode of the first season.";
                     let buf = skip_edit.entry(s.id).or_insert_with(|| s.skip.clone());
@@ -2859,7 +2899,7 @@ impl App {
                     // filler list from a web page: fetched on a click, applied on a second click
                     let open_here = filler_open.as_ref().is_some_and(|f| f.0 == s.id);
                     if !open_here {
-                        let find = ui.add(egui::Button::new(RichText::new("Find filler episodes").small().color(TEXT)).frame(false)).tip(
+                        let find = ui.add(egui::Button::new(RichText::new("Find filler episodes").small().color(TEXT())).frame(false)).tip(
                             "Looks the filler episodes up on a web page. Nothing is fetched until you press Fetch, and nothing changes until you press Use this list.",
                         );
                         if find.clicked() {
@@ -2871,7 +2911,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(muted("Show name"));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(egui::Button::new(RichText::new("Close").small().color(TEXT)).frame(false)).clicked() {
+                                if ui.add(egui::Button::new(RichText::new("Close").small().color(TEXT())).frame(false)).clicked() {
                                     close = true;
                                 }
                                 let busy = v.filler.as_ref().is_some_and(|f| f.busy);
@@ -2890,9 +2930,9 @@ impl App {
                             if f.busy {
                                 ui.label(muted("Fetching the page."));
                             } else if f.ok {
-                                ui.add(egui::Label::new(RichText::new(format!("Filler episodes on that page: {}", f.text)).small().color(TEXT)).wrap());
+                                ui.add(egui::Label::new(RichText::new(format!("Filler episodes on that page: {}", f.text)).small().color(TEXT())).wrap());
                                 if !f.note.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(f.note.as_str()).small().color(MUTED)).wrap());
+                                    ui.add(egui::Label::new(RichText::new(f.note.as_str()).small().color(MUTED())).wrap());
                                 }
                                 if ui.add(primary("Use this list", true)).tip("Puts these numbers in the filler field. They are not downloaded and not played. The field stays editable.").clicked() {
                                     skip_edit.insert(s.id, f.text.clone());
@@ -2900,7 +2940,7 @@ impl App {
                                     close = true;
                                 }
                             } else {
-                                ui.add(egui::Label::new(RichText::new(f.text.as_str()).small().color(RED)).wrap());
+                                ui.add(egui::Label::new(RichText::new(f.text.as_str()).small().color(RED())).wrap());
                             }
                         }
                         if close {
@@ -2921,7 +2961,7 @@ impl App {
                                 let field = |ui: &mut egui::Ui, text: &mut String, example: &str| {
                                     let mut edit = egui::TextEdit::singleline(text).hint_text(example).desired_width(40.0).margin(Margin::symmetric(4, 2));
                                     if !ok {
-                                        edit = edit.text_color(RED);
+                                        edit = edit.text_color(RED());
                                     }
                                     ui.add(edit).tip(hint);
                                 };
@@ -2929,7 +2969,7 @@ impl App {
                                 ui.label(muted("and"));
                                 field(ui, &mut e.1, "07:00");
                                 let state = if !ok { "Write both times like 01:00." } else if s.every_now { "Runs now." } else { "Waits for its hours." };
-                                ui.label(RichText::new(state).small().color(if ok { MUTED } else { RED }));
+                                ui.label(RichText::new(state).small().color(if ok { MUTED() } else { RED() }));
                             });
                         }
                         if on != s.everything || (ok && (e.0.trim() != s.every_from || e.1.trim() != s.every_to)) {
@@ -3038,7 +3078,7 @@ impl App {
         section(ui, "Enhancement", |ui| {
             let rtx_ok = v.rtx_note.is_empty();
             let group = |ui: &mut egui::Ui, label: &str| {
-                ui.label(RichText::new(label).small().color(TERT));
+                ui.label(RichText::new(label).small().color(TERT()));
             };
             group(ui, "Automatic");
             chips(ui, "p-auto", 3, &[("auto", "Auto"), ("off", "Off")], &mut s.shader, None);
@@ -3145,7 +3185,7 @@ impl App {
             };
             ui.label(muted(note));
             if !v.drop_note.is_empty() {
-                ui.add(egui::Label::new(RichText::new(v.drop_note.as_str()).small().color(RED)).wrap());
+                ui.add(egui::Label::new(RichText::new(v.drop_note.as_str()).small().color(RED())).wrap());
             }
             slider_row(ui, "Sharpen", "Sharpens edges after the preset. Small values such as 0.2 suit soft video. High values add halos. 0 is off.", &mut s.sharpen, d.sharpen, 0.0..=2.0, 0.05, 2, "");
             slider_row(ui, "Anti-ringing", "Reduces halos that the scaler leaves beside sharp edges. 0 is off. 0.6 suits most video.", &mut s.antiring, d.antiring, 0.0..=1.0, 0.05, 2, "");
@@ -3176,7 +3216,7 @@ impl App {
             "Colour",
             |ui| {
                 reset = ui
-                    .add(egui::Button::new(RichText::new("Reset").small().color(MUTED)).frame(false))
+                    .add(egui::Button::new(RichText::new("Reset").small().color(MUTED())).frame(false))
                     .tip("Sets brightness, contrast, saturation, gamma, sharpen, deband and anti-ringing back to their defaults.")
                     .clicked();
             },
@@ -3212,7 +3252,7 @@ impl App {
                 s.eq = vec![0; 10];
             }
             let name = types::EQ_PRESETS.iter().find(|p| p.1[..] == s.eq[..]).map(|p| p.0).unwrap_or("custom");
-            egui::CollapsingHeader::new(RichText::new(format!("Equaliser: {}", name.to_lowercase())).color(MUTED)).id_salt("eq").show(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new(format!("Equaliser: {}", name.to_lowercase())).color(MUTED())).id_salt("eq").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (label, gains) in types::EQ_PRESETS {
                         if ui.add(egui::Button::new(RichText::new(*label).small())).tip("Sets all ten bands to this preset.").clicked() {
@@ -3386,7 +3426,7 @@ impl App {
             );
             if s.per_show
                 && ui
-                    .add(egui::Button::new(RichText::new("Use the current style for all shows").small().color(TEXT)))
+                    .add(egui::Button::new(RichText::new("Use the current style for all shows").small().color(TEXT())))
                     .tip("Copies the current preset, colour, sound and subtitle style to every show. Styles stored per show are replaced. Changes made later are per show again.")
                     .clicked()
             {
@@ -3484,7 +3524,7 @@ impl App {
             );
             if s.multi_net != v.net_on {
                 let text = if s.multi_net { "Starts the next time the app starts." } else { "Stops the next time the app starts." };
-                ui.label(RichText::new(text).small().color(TEXT));
+                ui.label(RichText::new(text).small().color(TEXT()));
             }
             if s.multi_net {
                 if v.net_on && !s.net_adapters.iter().any(|n| n.use_it) {
@@ -3502,7 +3542,7 @@ impl App {
                     };
                     let c = &mut s.net_adapters[at];
                     ui.add_space(2.0);
-                    ui.checkbox(&mut c.use_it, RichText::new(a.name.as_str()).color(TEXT))
+                    ui.checkbox(&mut c.use_it, RichText::new(a.name.as_str()).color(TEXT()))
                         .tip("Use this adapter for downloads. Its connections start within a few seconds and end when the tick is removed.");
                     let state = if a.up { "connected" } else { "not connected" };
                     let mut line = format!("{}  \u{00B7}  {}  \u{00B7}  {}", a.kind, a.ip, state);
@@ -3511,7 +3551,7 @@ impl App {
                     }
                     ui.add(egui::Label::new(muted(line)).wrap());
                     if !a.note.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(a.note.as_str()).small().color(RED)).wrap());
+                        ui.add(egui::Label::new(RichText::new(a.note.as_str()).small().color(RED())).wrap());
                     }
                     if c.use_it {
                         toggle_row(ui, &mut c.metered, "Metered", "For a connection with a data limit, such as a phone hotspot. With an allowance set, the app stops using this adapter for the rest of the day once the allowance is used up.");
@@ -3561,12 +3601,12 @@ impl App {
             if top > 0.0 {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::hover());
                 let w = rect.width() / 14.0;
-                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER));
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER()));
                 for (i, d) in days.iter().enumerate().filter(|(_, d)| d.secs > 0.0) {
                     let slot = egui::Rect::from_min_size(egui::pos2(rect.left() + i as f32 * w, rect.top()), vec2(w - 3.0, rect.height()));
                     let bar_h = (d.secs / top) as f32 * (rect.height() - 2.0) + 2.0;
                     let bar = egui::Rect::from_min_max(egui::pos2(slot.left(), slot.bottom() - bar_h), slot.max);
-                    ui.painter().rect_filled(bar, CornerRadius::same(2), if d.date == today { MUTED } else { TERT });
+                    ui.painter().rect_filled(bar, CornerRadius::same(2), if d.date == today { MUTED() } else { TERT() });
                     ui.interact(slot, ui.scope_id().with(("day", i)), egui::Sense::hover())
                         .on_hover_text(format!("{}: {}, {} {}", d.date, fmt_dur(d.secs), d.eps, if d.eps == 1 { "episode" } else { "episodes" }));
                 }
@@ -3575,7 +3615,7 @@ impl App {
             if *confirm {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Delete the watch history? It cannot be brought back.");
-                    if ui.button(RichText::new("Delete").color(RED)).clicked() {
+                    if ui.button(RichText::new("Delete").color(RED())).clicked() {
                         backend.send(Cmd::ClearHistory);
                         *confirm = false;
                     }
@@ -3602,7 +3642,7 @@ impl App {
             }
         });
         section(ui, "About", |ui| {
-            ui.label(RichText::new(format!("Torrent Queue Player {}", env!("CARGO_PKG_VERSION"))).color(TEXT));
+            ui.label(RichText::new(format!("Torrent Queue Player {}", env!("CARGO_PKG_VERSION"))).color(TEXT()));
             ui.label(muted(format!("Built {}", env!("TQP_BUILD_TIME"))));
             ui.horizontal(|ui| {
                 if ui.button("Check for updates").tip("Asks GitHub once for the latest release of this app. The request holds the app name and version and nothing else.").clicked() {
@@ -3618,7 +3658,7 @@ impl App {
             toggle_row(ui, &mut self.settings.update_check_start, "Check for updates at start", "At each start the app asks GitHub once whether a newer release exists. The request holds the app name and version and nothing else. Without a network nothing happens.");
             toggle_row(ui, &mut self.settings.update_auto, "Install updates without asking", "A newer release is downloaded, checked and installed while nothing plays, and the app starts again. Off: a note with an Update button shows instead.");
             ui.add_space(4.0);
-            ui.label(RichText::new("Bundled components").color(TEXT));
+            ui.label(RichText::new("Bundled components").color(TEXT()));
             for (name, what, licence) in types::COMPONENTS {
                 ui.add(egui::Label::new(muted(format!("{name}: {what}. {licence}."))).wrap());
             }
@@ -3633,25 +3673,138 @@ impl App {
                 }
             });
         });
-        section(ui, "Keyboard shortcuts", |ui| {
-            ui.label(muted("These keys work while the video or the window has focus. The layout follows PotPlayer."));
-            let mut group = "";
-            for (g, _, keys, what) in types::SHORTCUTS {
-                if *g != group {
-                    group = g;
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(*g).color(TEXT));
+        section(ui, "Appearance", |ui| {
+            toggle_row(ui, &mut self.settings.light_mode, "Light mode", "Light panels with dark text. The video and the controls on it stay as they are.");
+            ui.label(muted("Accent colour"));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                let current = theme::parse_hex(&self.settings.accent).unwrap_or(theme::DEFAULT_ACCENT);
+                for (name, c) in theme::ACCENTS {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
+                    ui.painter().circle_filled(rect.center(), 8.5, Color32::from_rgb(c[0], c[1], c[2]));
+                    if current == *c {
+                        ui.painter().circle_stroke(rect.center(), 11.0, Stroke::new(1.5, TEXT()));
+                    }
+                    if resp.tip(*name).clicked() {
+                        self.settings.accent = if *c == theme::DEFAULT_ACCENT { String::new() } else { theme::to_hex(*c) };
+                    }
                 }
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (cell, _) = ui.allocate_exact_size(vec2(112.0, 16.0), egui::Sense::hover());
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(cell), |ui| {
-                        ui.add(egui::Label::new(RichText::new(*keys).small().color(HELP)).wrap());
-                    });
-                    ui.add(egui::Label::new(muted(*what)).wrap());
-                });
+                let mut pick = current;
+                if ui.color_edit_button_srgb(&mut pick).tip("Opens a colour picker for any other colour.").changed() {
+                    self.settings.accent = theme::to_hex(pick);
+                }
+            });
+            let p = theme::pal();
+            ui.add(
+                egui::Label::new(muted(format!(
+                    "Contrast now: text {:.1}:1, secondary text {:.1}:1, accent as text {:.1}:1, text on accent buttons {:.1}:1. Each is the lowest value over the panel backgrounds. A picked colour with less than 4.5:1 as text is made {} until it has that.",
+                    p.worst(p.text),
+                    p.worst(p.muted),
+                    p.worst(p.accent),
+                    theme::contrast(p.on_accent, p.fill),
+                    if self.settings.light_mode { "darker" } else { "lighter" }
+                )))
+                .wrap(),
+            );
+        });
+        section(ui, "Keyboard shortcuts", |ui| self.keys_editor(ui));
+    }
+
+    /// Options > Keyboard shortcuts: every action with its keys, rebinding by key press, layouts.
+    fn keys_editor(&mut self, ui: &mut egui::Ui) {
+        ui.add(egui::Label::new(muted("One line per action, with its keys below it. A click on a key takes it away. \"Add key\" waits for the next key press. Changes are saved in data/input.conf; the file that comes with the app is not changed. They apply to the video that plays, and the menu on the video shows them from the next episode.")).wrap());
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let shown = self.key_profile.clone();
+            egui::ComboBox::from_id_salt("key_profile").selected_text(shown).width(120.0).show_ui(ui, |ui| {
+                for p in keys::PROFILES {
+                    ui.selectable_value(&mut self.key_profile, p.to_string(), *p);
+                }
+            });
+            if ui.button("Use this layout").tip("Replaces every change made here with the keys of the chosen layout. PotPlayer is the layout the app comes with. mpv default gives mpv's own keys to the actions mpv has. Undo brings the old keys back until the app closes.").clicked() {
+                self.key_undo = Some(self.keys.user.clone());
+                self.keys.user = keys::Keys::profile(&self.key_profile);
+                changed = true;
+            }
+            if self.key_undo.is_some() && ui.button("Undo").tip("Brings back the keys from before the last layout change.").clicked() {
+                self.keys.user = self.key_undo.take().unwrap_or_default();
+                changed = true;
             }
         });
+        let lines = self.keys.user.len();
+        ui.label(muted(if lines == 0 { "No key is changed.".to_string() } else { format!("Changed keys: {lines} lines in data/input.conf.") }));
+        ui.add(egui::TextEdit::singleline(&mut self.key_filter).hint_text("Filter by action or key").desired_width(f32::INFINITY));
+        // the key press the editor waited for
+        if let (Some(cmd), Some(key)) = (self.key_capture.clone(), self.key_captured.take()) {
+            self.key_capture = None;
+            match self.keys.taken_by(&key, &cmd) {
+                Some(owner) => self.key_conflict = Some((key, cmd, owner)),
+                None => {
+                    self.keys.bind(&key, &cmd);
+                    changed = true;
+                }
+            }
+        }
+        let needle = self.key_filter.trim().to_lowercase();
+        let mut group: Option<String> = None;
+        for a in self.keys.actions() {
+            if !needle.is_empty() && !a.label.to_lowercase().contains(&needle) && !a.keys.iter().any(|k| k.0.to_lowercase().contains(&needle)) {
+                continue;
+            }
+            if group.as_deref() != Some(a.group.as_str()) {
+                group = Some(a.group.clone());
+                ui.add_space(4.0);
+                ui.label(RichText::new(if a.group.is_empty() { "General" } else { a.group.as_str() }).color(TEXT()));
+            }
+            ui.add(egui::Label::new(muted(a.label.as_str())).wrap());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                ui.spacing_mut().button_padding = vec2(8.0, 3.0);
+                for (key, user) in &a.keys {
+                    let text = RichText::new(format!("{key}  \u{00D7}")).small().color(if *user { ACCENT() } else { HELP() });
+                    if ui.add(egui::Button::new(text)).tip("Takes this key away from the action. A key shown in the accent colour is one you added.").clicked() {
+                        if *user {
+                            self.keys.user.retain(|(k, _)| k != key);
+                        } else {
+                            self.keys.unbind(key);
+                        }
+                        changed = true;
+                    }
+                }
+                if self.key_capture.as_deref() == Some(a.cmd.as_str()) {
+                    ui.label(RichText::new("Press a key. Esc cancels.").small().color(ACCENT()));
+                } else if ui
+                    .add(egui::Button::new(RichText::new("Add key").small().color(TERT())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FAINT())))
+                    .tip("Waits for the next key press and gives that key to this action. Numpad keys and mouse buttons cannot be told apart here: write those in data/input.conf.")
+                    .clicked()
+                {
+                    self.key_capture = Some(a.cmd.clone());
+                    self.key_captured = None;
+                    self.key_conflict = None;
+                }
+            });
+            if let Some((key, cmd, owner)) = self.key_conflict.clone().filter(|c| c.1 == a.cmd) {
+                ui.add(egui::Label::new(RichText::new(format!("{key} is the key for \"{owner}\". Replace takes it away from there.")).small().color(RED())).wrap());
+                ui.horizontal(|ui| {
+                    if ui.button("Replace").clicked() {
+                        self.keys.bind(&key, &cmd);
+                        self.key_conflict = None;
+                        changed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.key_conflict = None;
+                    }
+                });
+            }
+        }
+        if changed {
+            self.backend.send(Cmd::SetKeys(self.keys.user.clone()));
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Media keys and controller").color(TEXT()));
+        ui.add(egui::Label::new(muted("The media keys of the keyboard (play/pause, next, previous, stop) work while this window is in front.")).wrap());
+        toggle_row(ui, &mut self.settings.media_global, "Media keys in other programs too", "The media keys act on this app while another program is in front. Other players that listen to these keys react as well. Off: only while this window is in front.");
+        toggle_row(ui, &mut self.settings.controller, "Use a game controller", "While this window is in front: A plays or pauses, the bumpers go to the previous or next episode, the triggers, the left stick and D-pad left or right seek 5 s, D-pad up or down change the volume. For Xbox-style controllers (XInput).");
     }
 }
 
@@ -3761,15 +3914,40 @@ impl eframe::App for App {
 
         // fullscreen follows mpv's own property (f, double-click, Esc, its on-screen button)
         let want_fs = self.backend.fullscreen.load(Ordering::Relaxed);
-        let (f11, esc) = ui.input(|i| (i.key_pressed(egui::Key::F11), i.key_pressed(egui::Key::Escape)));
-        // before the picture is up mpv cannot take "f": the app handles it (text fields excepted)
-        let f_key = !(playing && v.started) && !ctx.egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let look = (self.settings.light_mode, self.settings.accent.clone());
+        if self.look.as_ref() != Some(&look) {
+            apply_colours(&ctx, look.0, &look.1);
+            self.look = Some(look);
+        }
+        // the shortcut editor waits for a key: that key goes to the editor and nowhere else
+        if self.key_capture.is_some() {
+            let (cancel, got) = ui.input(|i| (i.key_pressed(egui::Key::Escape), mpv_keys(&i.events).into_iter().next()));
+            if cancel {
+                self.key_capture = None;
+            } else if got.is_some() {
+                self.key_captured = got;
+            }
+            ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))));
+        }
+        // keys of the app's own actions follow the key bindings in use (bundled file and the user's changes)
+        let pressed: Vec<String> = ui.input(|i| mpv_keys(&i.events));
+        let typing = ctx.egui_wants_keyboard_input();
+        let idle = !(playing && v.started);
+        let hit = |what: &str, when: bool| when && pressed.iter().any(|k| self.keys.app_command(k) == Some(what) && (is_fkey(k) || !typing));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let f11 = pressed.iter().any(|k| is_fkey(k) && self.keys.app_command(k) == Some("toggle-fullscreen"));
+        // before the picture is up mpv cannot take the fullscreen key: the app handles it (text fields excepted)
+        let f_key = !typing && idle && pressed.iter().any(|k| !is_fkey(k) && self.keys.app_command(k) == Some("toggle-fullscreen"));
         // panels and files: the same keys with and without a video
-        let (f2, f3, f5, f6) = ui.input(|i| {
-            let plain = |k| i.key_pressed(k) && i.modifiers.is_none();
-            (plain(egui::Key::F2), plain(egui::Key::F3), plain(egui::Key::F5), plain(egui::Key::F6))
-        });
-        if !(playing && v.started) && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
+        let (f2, f3, f5, f6) = (hit("open-folder", true), hit("open-file", true), hit("toggle-options", true), hit("toggle-playlist", true));
+        let (hit_reopen, hit_top, hit_mini) = (hit("reopen-last", idle), hit("on-top", idle), hit("mini", idle));
+        // these never go to mpv as well: the app has acted on them
+        let direct = |k: &str| {
+            let c = self.keys.app_command(k);
+            matches!(c, Some("open-folder" | "open-file" | "toggle-options" | "toggle-playlist")) || is_fkey(k) && c == Some("toggle-fullscreen")
+        };
+        let to_mpv: Vec<String> = pressed.iter().filter(|k| !direct(k)).cloned().collect();
+        if hit_reopen {
             self.send(Cmd::ReopenLast);
         }
         if f2 {
@@ -3812,7 +3990,7 @@ impl eframe::App for App {
                 });
             }
             if !ctx.egui_wants_keyboard_input() {
-                for key in ui.input(|i| mpv_keys(&i.events)) {
+                for key in to_mpv {
                     self.send(Cmd::Key(key));
                 }
             }
@@ -3823,7 +4001,7 @@ impl eframe::App for App {
         }
         if self.fullscreen && self.jump.is_some() {
             egui::Panel::top("jump")
-                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(8, 0)))
+                .frame(egui::Frame::new().fill(BG()).inner_margin(Margin::symmetric(8, 0)))
                 .resizable(false)
                 .exact_size(44.0)
                 .show_separator_line(false)
@@ -3835,7 +4013,7 @@ impl eframe::App for App {
         }
         if !self.fullscreen && self.mini.is_none() {
             egui::Panel::top("header")
-                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(8, 0)))
+                .frame(egui::Frame::new().fill(BG()).inner_margin(Margin::symmetric(8, 0)))
                 .resizable(false)
                 .exact_size(44.0)
                 .show_separator_line(false)
@@ -3843,25 +4021,25 @@ impl eframe::App for App {
             let u = &v.update;
             if self.updated_note || !u.busy.is_empty() || !u.error.is_empty() || (!u.available.is_empty() && !u.later) {
                 egui::Panel::top("update")
-                    .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(12, 4)))
+                    .frame(egui::Frame::new().fill(BG()).inner_margin(Margin::symmetric(12, 4)))
                     .show_separator_line(false)
                     .show(ui, |ui| self.update_bar(ui, &v));
             }
             if !v.mpv_found || !v.shaders_found || !v.message.is_empty() || !v.guard.is_empty() {
                 egui::Panel::top("banners")
-                    .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(12, 8)))
+                    .frame(egui::Frame::new().fill(BG()).inner_margin(Margin::symmetric(12, 8)))
                     .show_separator_line(false)
                     .show(ui, |ui| self.banners(ui, &v));
             }
 
             // drawers: animated width; the video child follows because egui cannot draw over it
-            let drawer = egui::Frame::new().fill(CARD);
+            let drawer = egui::Frame::new().fill(CARD());
             let lt = ctx.animate_bool_with_time(egui::Id::unique("left_drawer"), self.settings.left_open, 0.18);
             if lt > 0.0 {
                 egui::Panel::left("options").frame(drawer).resizable(false).show_separator_line(false).exact_size(LEFT_W * lt).show(ui, |ui| {
                     let area = ui.max_rect();
                     ui.set_clip_rect(area);
-                    ui.painter().vline(area.right() - 0.5, area.y_range(), Stroke::new(1.0, BORDER));
+                    ui.painter().vline(area.right() - 0.5, area.y_range(), Stroke::new(1.0, BORDER()));
                     let full = egui::Rect::from_min_max(egui::pos2(area.right() - LEFT_W, area.top()), area.max).shrink2(vec2(12.0, 0.0));
                     let strip_on = ui.rect_contains_pointer(area) || std::env::var_os("TQP_TEST_HINT").is_some();
                     let (full, strip) = full.split_top_bottom_at_y(full.bottom() - if strip_on { HINT_H } else { 0.0 });
@@ -3891,7 +4069,7 @@ impl eframe::App for App {
                 egui::Panel::right("playlist").frame(drawer).resizable(false).show_separator_line(false).exact_size(RIGHT_W * rt).show(ui, |ui| {
                     let area = ui.max_rect();
                     ui.set_clip_rect(area);
-                    ui.painter().vline(area.left() + 0.5, area.y_range(), Stroke::new(1.0, BORDER));
+                    ui.painter().vline(area.left() + 0.5, area.y_range(), Stroke::new(1.0, BORDER()));
                     let full = egui::Rect::from_min_size(area.min, vec2(RIGHT_W, area.height())).shrink2(vec2(12.0, 0.0));
                     let strip_on = ui.rect_contains_pointer(area) || std::env::var_os("TQP_TEST_HINT").is_some();
                     let (full, strip) = full.split_top_bottom_at_y(full.bottom() - if strip_on { HINT_H } else { 0.0 });
@@ -3953,10 +4131,10 @@ impl eframe::App for App {
         }
 
         // Ctrl+T without a video (with one, mpv sends "on-top")
-        if !(playing && v.started) && !ctx.egui_wants_keyboard_input() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::T)) {
+        if hit_top {
             self.toggle_on_top(&ctx);
         }
-        if !(playing && v.started) && !ctx.egui_wants_keyboard_input() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
+        if hit_mini {
             self.toggle_mini(&ctx);
         }
         // a video that starts during the countdown cancels it (the view can still show the old one for a frame)
@@ -3970,13 +4148,13 @@ impl eframe::App for App {
             let rect = ui.max_rect();
             self.video_area = rect.size();
             if self.countdown.is_some() {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL);
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL());
                 self.countdown_card(ui);
                 return;
             }
             self.choose.retain(|id, _| v.choosing.iter().any(|c| c.id == *id));
             if let Some(c) = v.choosing.first() {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL);
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL());
                 self.choose_dialog(ui, &v, c);
                 return;
             }
@@ -3992,11 +4170,11 @@ impl eframe::App for App {
                     ]);
                 }
                 Some(id) => {
-                    ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL);
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL());
                     self.buffering_card(ui, &v, id);
                 }
                 None => {
-                    ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL);
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, WELL());
                     self.idle_card(ui, &v);
                 }
             }
