@@ -147,7 +147,6 @@ impl Stack {
         }
     }
 }
-pub const SCALERS: &[&str] = &["ewa_lanczossharp", "ewa_lanczos", "lanczos", "spline36", "bilinear"];
 pub const ON_START: &[&str] = &["continue paused", "continue playing", "do nothing"];
 pub const HWDECS: &[&str] = &["auto-safe", "nvdec", "d3d11va", "no"];
 

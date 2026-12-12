@@ -1,6 +1,6 @@
 ; Inno Setup script - Torrent Queue Player
 #define AppName "Torrent Queue Player"
-#define AppVersion "1.2.0"
+#define AppVersion "1.4.0"
 #define AppExe "torrent-queue-player.exe"
 
 [Setup]

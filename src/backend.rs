@@ -3061,12 +3061,18 @@ impl Core {
         if old.deband != new.deband { set("deband", json!(yn(new.deband))); }
         if old.interpolation != new.interpolation { set("interpolation", json!(yn(new.interpolation))); }
         if old.hwdec != new.hwdec { set("hwdec", json!(new.hwdec)); }
-        if old.shader != new.shader {
+        if old.shader != new.shader || (new.shader == "custom" && old.stack != new.stack) {
             let preset = self.resolved(&new.shader);
             if preset != *self.applied_shader.borrow() {
                 self.set_shaders(&preset);
             }
-            let text = if new.shader == "auto" { format!("Enhance: auto ({preset})") } else { format!("Enhance: {preset}") };
+            let text = if new.shader == "auto" {
+                format!("Enhance: auto ({preset})")
+            } else if let Some(st) = Stack::from_key(&preset) {
+                format!("Enhance: custom ({}, {}, {})", st.clean, st.upscale, st.sharpen)
+            } else {
+                format!("Enhance: {preset}")
+            };
             self.mpv_send(json!(["show-text", text]));
         }
         let picture = |s: &Settings| {

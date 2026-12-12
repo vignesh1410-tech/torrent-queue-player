@@ -45,7 +45,9 @@ egui / eframe
 
 uosc 5.13.0
   On-video controls, menus and subtitle search for mpv. LGPL-2.1.
-  Shipped unmodified in mpv/portable_config (scripts/uosc, fonts).
+  Shipped in mpv/portable_config (scripts/uosc, fonts). Two files are changed for this app and marked
+  in the source: elements/Timeline.lua (cached ranges drawn as a thin line) and lib/utils.lua (time
+  labels of videos under 1 minute). The changed files are in assets/portable_config/scripts/uosc.
   https://github.com/tomasklaen/uosc
   License text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
 

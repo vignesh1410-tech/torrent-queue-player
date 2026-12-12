@@ -1,6 +1,15 @@
 Torrent Queue Player - changes
 ==============================
 
+1.4.0 (2026-12-12)
+
+- Custom enhancement: three stages that combine (clean-up, upscale, sharpener), under the presets. A preset fills the stages, an edit makes a custom stack. Up to 3 custom stacks can be saved under a name. A note says when a choice drops frames.
+- Presets are grouped: Automatic, Anime line art, Keeps texture, Graphics driver.
+- Torrent cards are one line each. A click on the name shows filler episodes and skip settings. The "..." menu has Files, Copy link, Open folder and Remove. Remove asks first when it deletes data.
+- On-video bar: a 3 px progress line when the controls are hidden. Cached parts show as a thin line. Short videos show times as 0:08.
+- The help strip shows only in the panel under the pointer. One button folds or unfolds all sections.
+- Scaler names say what they do. Links are neutral; orange marks the selection and the main action.
+
 1.3.0 (2026-12-12)
 
 - Several networks (Options, Networks, off by default): peer connections are spread over the adapters you tick, for example Wi-Fi and a phone hotspot. Speed per adapter is shown. A metered adapter can have an allowance per day; when it is used up the adapter is dropped until the next day. The app changes nothing in the Windows network settings.

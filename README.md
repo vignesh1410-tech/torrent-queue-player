@@ -4,7 +4,9 @@ A Windows video player for watching a long series from torrents on a drive with 
 
 It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the app window. Torrents run on [librqbit](https://github.com/ikatson/rqbit).
 
-![Main window](docs/screenshot.png)
+![Playing an episode](docs/screenshot.png)
+
+![Presets, enhancement stages and playlist](docs/screenshot-panels.png)
 
 ## What it does
 
@@ -17,12 +19,15 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Filler episodes: type the numbers to leave out, or fetch the list for a show from a filler list site with one click.
 - Stops downloading when free space drops under a limit (default 5 GB).
 - Continues where you left off after a restart.
+- A card with the next episode shows 10 s before the end, with Play now and Cancel.
+- Disk use per torrent and in total.
 - Optional: spread peer connections over several network adapters (Wi-Fi, Ethernet, phone hotspot), with a daily allowance for metered ones.
 
 **Picture**
 
 - Upscaling presets that switch while the video plays: Anime4K (Fast, Balanced, Quality, Ultra, Soft, Denoise), FSRCNNX (Detail), AMD FSR 1, NVIDIA Image Scaling, and NVIDIA RTX Video Super Resolution on RTX cards.
 - Auto picks a preset from the source resolution.
+- Custom enhancement: combine one clean-up stage, one upscaler and a sharpener, and save up to 3 stacks as your own presets.
 - Sharpen, anti-ringing, deband and colour controls. Each show keeps its own picture and sound settings.
 - Renders on the graphics adapter you choose, which matters on laptops with two.
 

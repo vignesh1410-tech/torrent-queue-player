@@ -806,9 +806,6 @@ enum Icon {
     Down,
     Up,
     Pause,
-    Files,
-    Link,
-    Bin,
     ChevronDown,
     ChevronRight,
 }
@@ -852,20 +849,6 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, color: Color32) {
         Icon::Pause => {
             p.rect_filled(egui::Rect::from_min_max(at(-4.5, -5.0), at(-1.5, 5.0)), CornerRadius::same(1), color);
             p.rect_filled(egui::Rect::from_min_max(at(1.5, -5.0), at(4.5, 5.0)), CornerRadius::same(1), color);
-        }
-        Icon::Files => {
-            p.rect_stroke(egui::Rect::from_min_max(at(-5.0, -6.0), at(5.0, 6.0)), CornerRadius::same(2), s, egui::StrokeKind::Middle);
-            p.line_segment([at(-2.5, -2.0), at(2.5, -2.0)], s);
-            p.line_segment([at(-2.5, 2.0), at(2.5, 2.0)], s);
-        }
-        Icon::Link => {
-            p.rect_stroke(egui::Rect::from_min_max(at(-6.5, -2.5), at(0.5, 2.5)), CornerRadius::same(3), s, egui::StrokeKind::Middle);
-            p.rect_stroke(egui::Rect::from_min_max(at(-0.5, -2.5), at(6.5, 2.5)), CornerRadius::same(3), s, egui::StrokeKind::Middle);
-        }
-        Icon::Bin => {
-            p.line_segment([at(-5.5, -4.0), at(5.5, -4.0)], s);
-            p.line_segment([at(-1.5, -6.0), at(1.5, -6.0)], s);
-            p.rect_stroke(egui::Rect::from_min_max(at(-4.0, -4.0), at(4.0, 6.0)), CornerRadius::same(1), s, egui::StrokeKind::Middle);
         }
         Icon::ChevronDown => {
             p.line_segment([at(-4.0, -2.0), at(0.0, 2.0)], s);
@@ -940,20 +923,6 @@ fn primary(text: impl Into<String>, enabled: bool) -> egui::Button<'static> {
     } else {
         egui::Button::new(RichText::new(text).color(TERT)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FAINT))
     }
-}
-
-/// Small button with an icon and a label, 28 px high.
-fn icon_label_button(ui: &mut egui::Ui, icon: Icon, label: &str, color: Color32) -> egui::Response {
-    let font = TextStyle::Small.resolve(ui.style());
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 36.0, 28.0), egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let fill = if resp.hovered() { WIDGET_HOVER } else { WIDGET };
-        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-        paint_icon(ui.painter(), egui::pos2(rect.left() + 15.0, rect.center().y), icon, color);
-        ui.painter().galley(egui::pos2(rect.left() + 27.0, rect.center().y - galley.size().y / 2.0), galley, color);
-    }
-    resp
 }
 
 thread_local! {
