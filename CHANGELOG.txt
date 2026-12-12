@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.5.0 (2026-12-12)
+
+- Buffering: an episode that is still downloading starts once enough video is buffered. The amount follows the download speed: 2 s when the download is well ahead, up to 20 s when it is slower than playback. The header shows an estimate of when it can play without pauses. When playback has to wait for data, a note on the video says why.
+
 1.4.0 (2026-12-12)
 
 - Custom enhancement: three stages that combine (clean-up, upscale, sharpener), under the presets. A preset fills the stages, an edit makes a custom stack. Up to 3 custom stacks can be saved under a name. A note says when a choice drops frames.

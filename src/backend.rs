@@ -373,6 +373,9 @@ struct Core {
     /// Dropped-frame count when the preset last changed, and when: judged 10 s later.
     drop_watch: std::cell::Cell<Option<(Instant, i64)>>,
     drop_note: String,
+    play_estimate: String,
+    /// Value of mpv's cache-pause-wait that is set now.
+    cache_wait: f64,
     /// Scale factor of the RTX Video filter that is set in mpv now (0 = filter not set).
     vsr_scale: std::cell::Cell<f64>,
     /// The driver refused RTX Video in this run: what mpv logged.
@@ -671,8 +674,27 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         cmd(Cmd::Stop);
         let _ = until(&view, 8, |v| v.playing.is_none()).await;
         case!("per-show style: stored for both shows", state()["profiles"].as_object().is_some_and(|m| m.len() >= 2 && m.values().any(|p| p["shader"] == "nis")));
+        // custom stack reaches mpv as a chain
+        let mut c = snap().settings;
+        c.shader = "custom".into();
+        c.stack = Stack { clean: "none".into(), upscale: "fsr".into(), sharpen: "adaptive".into(), strength: 0.5 };
+        cmd(Cmd::Play(Some(first)));
+        let _ = until(&view, 25, |v| v.playing == Some(first) && v.started).await;
+        cmd(Cmd::Settings(c.clone()));
+        case!("custom stages: the stack is applied", until(&view, 6, |v| v.applied_shader == "custom:none:fsr:adaptive:0.50").await);
+        c.shader = "off".into();
+        cmd(Cmd::Settings(c));
+        cmd(Cmd::Stop);
+        let _ = until(&view, 8, |v| v.playing.is_none()).await;
         cmd(Cmd::RemoveSource(sid));
         case!("remove torrent: it leaves the list", until(&view, 15, |v| src(v).is_none()).await);
+        cmd(Cmd::ReopenLast);
+        case!("open the most recent again: the removed torrent comes back", until(&view, 40, |v| src(v).is_some()).await);
+        if let Some(again) = src(&snap()) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            cmd(Cmd::RemoveSource(again));
+            let _ = until(&view, 15, |v| src(v).is_none()).await;
+        }
     }
     cmd(Cmd::Settings(before));
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -867,6 +889,8 @@ impl Core {
             applied_shader: Default::default(),
             drop_watch: Default::default(),
             drop_note: String::new(),
+            play_estimate: String::new(),
+            cache_wait: 3.0,
             vsr_scale: Default::default(),
             vsr_error: None,
             auto_last: "balanced".into(),
@@ -2016,6 +2040,7 @@ impl Core {
         }
         self.remember_profile();
         self.drop_check();
+        self.buffer_plan();
         self.storage_guard().await;
         self.net_tick();
         if self.ticks % 10 == 1 {
@@ -2101,6 +2126,7 @@ impl Core {
             settings_seq: self.settings_seq,
             shader_note: self.shader_note(),
             drop_note: self.drop_note.clone(),
+            play_estimate: self.play_estimate.clone(),
             perf: self.perf(),
             mpv_found: self.mpv_path.is_some(),
             shaders_found: self.shader_dir.join("Anime4K_Clamp_Highlights.glsl").exists(),
@@ -2303,6 +2329,37 @@ impl Core {
         Some(out)
     }
 
+    /// While the episode that plays is still downloading: how much buffered video mpv waits for
+    /// (more when the download is slower than playback), and the estimate shown in the header.
+    fn buffer_plan(&mut self) {
+        let Some(id) = self.playing.filter(|p| !self.is_local(p.0)) else {
+            self.play_estimate.clear();
+            return;
+        };
+        let (have, len) = self.file_have(id);
+        if len == 0 || have >= len || self.pb.dur <= 0.0 {
+            self.play_estimate.clear();
+            return;
+        }
+        let rate = self
+            .sources
+            .iter()
+            .find(|s| s.id == id.0)
+            .and_then(|s| s.handle.as_ref())
+            .and_then(|h| h.stats().live.map(|l| l.download_speed.mbps * 1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let wait = cache_wait(rate, len as f64 / self.pb.dur);
+        if wait != self.cache_wait {
+            self.cache_wait = wait;
+            self.mpv_send(json!(["set_property", "cache-pause-wait", wait]));
+        }
+        self.play_estimate = match smooth_wait(len, have, self.pb.dur, self.pb.pos, rate) {
+            None => "No estimate: nothing is downloading.".to_string(),
+            Some(w) if w < 1.0 => "The download keeps ahead of playback (estimate).".to_string(),
+            Some(w) => format!("Can play without pauses in about {} (estimate).", fmt_clock(w)),
+        };
+    }
+
     /// 10 s after a preset change: says so when more than 1% of the frames were dropped.
     fn drop_check(&mut self) {
         let Some((at, before)) = self.drop_watch.get() else { return };
@@ -2414,7 +2471,8 @@ impl Core {
             "--cache=yes".into(),
             "--cache-pause=yes".into(),
             "--cache-pause-wait=3".into(),
-            "--cache-pause-initial=no".into(),
+            // playback starts once that much video is buffered
+            "--cache-pause-initial=yes".into(),
             "--network-timeout=3600".into(),
             format!("--screenshot-directory={}", self.screenshot_dir().to_string_lossy()),
             "--demuxer-max-bytes=128MiB".into(),
@@ -2520,6 +2578,8 @@ impl Core {
         self.stop_chain = false;
         self.force_finish = false;
         self.next_card = 0;
+        self.play_estimate.clear();
+        self.cache_wait = 3.0;
         self.drop_note.clear();
         self.drop_watch.set(None);
         self.pb = Playback::default();
@@ -3134,7 +3194,19 @@ impl Core {
                     }
                 }
                 "paused-for-cache" => {
-                    self.pb.buffering = v.as_bool().unwrap_or(false);
+                    let now = v.as_bool().unwrap_or(false);
+                    // say why the picture stands still, and when it moves again
+                    if now != self.pb.buffering && self.pb.pos > 1.0 {
+                        let text = if !now {
+                            "Playing again"
+                        } else if self.guard {
+                            "Paused: waiting for data. Downloads are stopped by the free-space limit."
+                        } else {
+                            "Paused: waiting for data. The download is slower than playback."
+                        };
+                        self.mpv_send(json!(["show-text", text, 4000]));
+                    }
+                    self.pb.buffering = now;
                     self.ctx.request_repaint();
                 }
                 "cache-buffering-state" => if let Some(x) = v.as_f64() { self.pb.buffer_percent = x },
@@ -3556,6 +3628,33 @@ fn local_date() -> String {
         t
     };
     format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// Seconds of buffered video that mpv waits for before it starts or plays on after it ran dry:
+/// little when the download is faster than the video's bitrate, more when it is slower.
+fn cache_wait(rate: f64, bitrate: f64) -> f64 {
+    if bitrate <= 0.0 {
+        return 3.0;
+    }
+    match rate / bitrate {
+        r if r >= 1.5 => 2.0,
+        r if r >= 1.0 => 5.0,
+        r if r >= 0.5 => 10.0,
+        _ => 20.0,
+    }
+}
+
+/// Seconds to wait before playing on, so that the rest of the file arrives before playback reaches
+/// it at the current download rate (bytes per second). None when nothing is downloading.
+fn smooth_wait(len: u64, have: u64, dur: f64, pos: f64, rate: f64) -> Option<f64> {
+    let left = len.saturating_sub(have) as f64;
+    if left <= 0.0 {
+        return Some(0.0);
+    }
+    if rate < 1.0 || dur <= 0.0 {
+        return None;
+    }
+    Some((left / rate - (dur - pos).max(0.0)).max(0.0))
 }
 
 /// Free-space limit: on below the limit, off again only 0.2 GB above it, so it does not flicker.
@@ -4132,6 +4231,22 @@ mod tests {
             }
         }
         std::fs::write(out, text).unwrap();
+    }
+
+    #[test]
+    fn buffering_plan() {
+        // 100 MB, 1000 s: bitrate 100 kB/s
+        let (len, dur) = (100_000_000u64, 1000.0);
+        // faster than playback: no wait
+        assert_eq!(smooth_wait(len, 0, dur, 0.0, 200_000.0), Some(0.0));
+        // half the bitrate: the download needs 2000 s for 1000 s of video, so 1000 s head start
+        assert_eq!(smooth_wait(len, 0, dur, 0.0, 50_000.0), Some(1000.0));
+        // half of the file is there and playback is at the start: 1000 s download, 1000 s video
+        assert_eq!(smooth_wait(len, 50_000_000, dur, 0.0, 50_000.0), Some(0.0));
+        assert_eq!(smooth_wait(len, len, dur, 0.0, 0.0), Some(0.0));
+        assert_eq!(smooth_wait(len, 0, dur, 0.0, 0.0), None);
+        assert_eq!((cache_wait(200_000.0, 100_000.0), cache_wait(100_000.0, 100_000.0), cache_wait(60_000.0, 100_000.0), cache_wait(0.0, 100_000.0)), (2.0, 5.0, 10.0, 20.0));
+        assert_eq!(cache_wait(5.0, 0.0), 3.0);
     }
 
     #[test]

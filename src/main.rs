@@ -1362,6 +1362,9 @@ impl App {
                 job.append(&format!("{status}   "), 0.0, fmt(if status == "Paused" { MUTED } else { ACCENT }));
             }
             job.append(&name, 0.0, fmt(TEXT));
+            if !v.play_estimate.is_empty() {
+                job.append(&format!("   {}", v.play_estimate), 0.0, fmt(MUTED));
+            }
             let w = (bar.width() - 640.0).max(160.0);
             let rect = egui::Rect::from_center_size(bar.center(), vec2(w, 20.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)), |ui| {

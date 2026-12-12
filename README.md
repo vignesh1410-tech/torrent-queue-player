@@ -13,7 +13,7 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 **Playlist and downloads**
 
 - Add magnet links, `.torrent` files, or local video files and folders. A file chooser lets you tick the episodes you want.
-- Plays an episode while it downloads.
+- Plays an episode while it downloads. Playback starts when enough is buffered, and the header shows an estimate of when it can play without pauses.
 - Downloads the next 4 episodes ahead (adjustable) and nothing more.
 - Deletes an episode once you have watched 90 % of it (adjustable, can be turned off). One watched episode is kept for uploading to other peers.
 - Filler episodes: type the numbers to leave out, or fetch the list for a show from a filler list site with one click.

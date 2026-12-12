@@ -699,6 +699,8 @@ pub struct View {
     pub settings_seq: u64,
     /// What the "auto" enhancement preset resolved to, e.g. "Auto: Soft for 480p source".
     pub shader_note: String,
+    /// While an episode plays that is not downloaded yet: how long until it can play without pauses.
+    pub play_estimate: String,
     /// Set when the preset chosen last dropped more than 1% of the frames in its first 10 s.
     pub drop_note: String,
     /// Live playback figures, one per line.
