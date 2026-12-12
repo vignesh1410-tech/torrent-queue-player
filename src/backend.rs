@@ -181,6 +181,10 @@ struct EpFile {
     rel: PathBuf,
     len: u64,
     number: Option<u32>,
+    /// Some(n) in a torrent with two or more seasons, Some(0) for a special, else None.
+    season: Option<u32>,
+    /// Sorted after the numbered seasons and not chosen unless the user ticks it.
+    special: bool,
     /// Where the file starts inside the torrent's data.
     offset: u64,
 }
@@ -196,7 +200,8 @@ struct Source {
     files: Vec<EpFile>,
     applied: Option<HashSet<usize>>,
     skip: String,
-    skip_set: HashSet<u32>,
+    /// File ids of the filler episodes, worked out from `skip`.
+    skip_ids: HashSet<usize>,
     /// Intro and outro skipping for every episode of this source.
     skips: SkipCfg,
     paused: bool,
@@ -227,8 +232,13 @@ impl Source {
     fn is_included(&self, f: &EpFile) -> bool {
         match &self.included {
             Some(set) => set.contains(&f.file_id),
-            None => f.video,
+            None => f.video && !f.special,
         }
+    }
+
+    /// Works out which files the filler text means. Called when the text or the file list changes.
+    fn reskip(&mut self) {
+        self.skip_ids = skip_ids(&self.skip, &self.all);
     }
 
     /// Rebuilds the episode list from the chosen files.
@@ -244,7 +254,7 @@ impl Source {
     }
 
     fn skipped(&self, f: &EpFile) -> bool {
-        f.number.is_some_and(|n| self.skip_set.contains(&n))
+        self.skip_ids.contains(&f.file_id)
     }
 
     fn key(&self, f: &EpFile) -> String {
@@ -569,6 +579,13 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
     backend
 }
 
+/// The download window over the whole playlist in its order: the entry at `start` and the next
+/// `prefetch` entries. `held(i)` leaves entry i out without using up a place. A torrent further
+/// down the playlist gets nothing until the window reaches its first episode.
+fn playlist_window<T: Clone>(order: &[T], start: usize, prefetch: usize, held: impl Fn(usize) -> bool) -> Vec<T> {
+    order.iter().enumerate().skip(start).filter(|(i, _)| !held(*i)).take(prefetch + 1).map(|(_, e)| e.clone()).collect()
+}
+
 /// Self-test (TQP_SELFTEST=<folder>, only together with TQP_TEST_BG): drives the backend the way the
 /// window and the on-video controls do, and writes one PASS or FAIL line per case to data/selftest.txt.
 /// The folder holds `local/` (video files), `SelfTest.torrent`, and the torrent's data is expected
@@ -816,6 +833,61 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
             tokio::time::sleep(Duration::from_secs(2)).await;
             cmd(Cmd::RemoveSource(again));
             let _ = until(&view, 15, |v| src(v).is_none()).await;
+        }
+    }
+    // ---- two torrents without data: the second one waits until the window reaches it
+    {
+        let locals: Vec<EpId> = snap().episodes.iter().filter(|e| e.local && !matches!(e.state, EpState::Watched | EpState::Skipped)).map(|e| e.id).collect();
+        cmd(Cmd::Bulk(BulkOp::Skip, locals.clone()));
+        cmd(Cmd::Add(dir.join("WaitA.torrent").to_string_lossy().into_owned()));
+        let by = |v: &View, name: &str| v.sources.iter().find(|s| !s.local && s.name == name).cloned();
+        let eps_of = |v: &View, id: usize| v.episodes.iter().filter(|e| e.id.0 == id).cloned().collect::<Vec<_>>();
+        let a_ok = until(&view, 30, |v| by(v, "WaitA").is_some_and(|s| eps_of(v, s.id).len() == 3)).await;
+        cmd(Cmd::Add(dir.join("WaitB.torrent").to_string_lossy().into_owned()));
+        let b_ok = until(&view, 30, |v| by(v, "WaitB").is_some_and(|s| eps_of(v, s.id).len() == 6)).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let v = snap();
+        if let (true, true, Some(a), Some(b)) = (a_ok, b_ok, by(&v, "WaitA"), by(&v, "WaitB")) {
+            let on_disk = eps_of(&v, b.id).iter().filter(|e| Path::new(&e.path).exists()).count();
+            lines.push(format!("INFO second torrent: {on_disk} of 6 files exist on disk while it waits, {} bytes used", b.disk));
+            case!(
+                "second torrent: no file is selected while the first has more episodes left than the window holds",
+                a.wanted == 2 && !a.waiting && b.wanted == 0 && b.waiting && eps_of(&v, b.id).iter().all(|e| e.state == EpState::Waiting)
+            );
+            // two of the first torrent's three episodes are done: the window (2 places) reaches the second torrent
+            let a_eps = eps_of(&v, a.id);
+            cmd(Cmd::Bulk(BulkOp::Skip, vec![a_eps[0].id, a_eps[1].id]));
+            case!(
+                "second torrent: its first episode is selected when the window reaches it",
+                until(&view, 10, |v| by(v, "WaitB").is_some_and(|s| s.wanted == 1 && !s.waiting) && by(v, "WaitA").is_some_and(|s| s.wanted == 1)).await
+            );
+            let b_eps = eps_of(&snap(), b.id);
+            let had = by(&snap(), "WaitB").map(|s| s.wanted).unwrap_or(9);
+            cmd(Cmd::Bulk(BulkOp::DownloadNow, vec![b_eps[4].id]));
+            case!("second torrent: Download now on one episode adds only that episode", until(&view, 10, |v| by(v, "WaitB").is_some_and(|s| s.wanted == had + 1)).await);
+            cmd(Cmd::RemoveSource(a.id));
+            cmd(Cmd::RemoveSource(b.id));
+            let _ = until(&view, 15, |v| by(v, "WaitA").is_none() && by(v, "WaitB").is_none()).await;
+        } else {
+            case!("second torrent: both test torrents were added", false);
+        }
+        cmd(Cmd::Add(dir.join("TwoS.torrent").to_string_lossy().into_owned()));
+        if until(&view, 30, |v| by(v, "TwoS").is_some_and(|s| !eps_of(v, s.id).is_empty())).await {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let v = snap();
+            let two = by(&v, "TwoS").unwrap();
+            let got: Vec<(Option<u32>, Option<u32>)> = eps_of(&v, two.id).iter().map(|e| (e.season, e.number)).collect();
+            case!("seasons: the order is season then episode, and the special is not in the playlist", got == vec![(Some(1), Some(2)), (Some(1), Some(10)), (Some(2), Some(1)), (Some(2), Some(2))]);
+            cmd(Cmd::SetSkip(two.id, "S2:1, 1".into()));
+            let filler = |v: &View| eps_of(v, two.id).iter().filter(|e| e.state == EpState::Skipped).map(|e| (e.season, e.number)).collect::<Vec<_>>();
+            case!("seasons: filler \"S2:1, 1\" marks S2 E1 and the first episode of the list", until(&view, 6, |v| filler(v) == vec![(Some(1), Some(2)), (Some(2), Some(1))]).await);
+            cmd(Cmd::RemoveSource(two.id));
+            let _ = until(&view, 15, |v| by(v, "TwoS").is_none()).await;
+        } else {
+            case!("seasons: the test torrent was added", false);
+        }
+        for id in locals {
+            cmd(Cmd::Unwatch(id));
         }
     }
     cmd(Cmd::Settings(before));
@@ -1160,7 +1232,7 @@ impl Core {
             error: None,
             files: Vec::new(),
             applied: None,
-            skip_set: parse_skip(&skip),
+            skip_ids: HashSet::new(),
             skip,
             skips: SkipCfg::default(),
             paused,
@@ -1248,7 +1320,7 @@ impl Core {
                 files: Vec::new(),
                 applied: None,
                 skip: String::new(),
-                skip_set: HashSet::new(),
+                skip_ids: HashSet::new(),
                 skips: self.local_skips.clone(),
                 paused: false,
                 all: Vec::new(),
@@ -1285,6 +1357,8 @@ impl Core {
                 file_id: next,
                 video: true,
                 number: episode_number(&name),
+                season: None,
+                special: false,
                 name,
                 offset: 0,
                 len: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
@@ -1293,6 +1367,7 @@ impl Core {
             next += 1;
         }
         s.all.sort_by(|a, b| natural_cmp(&a.rel.to_string_lossy(), &b.rel.to_string_lossy()));
+        s.reskip();
         s.files = s.all.clone();
         let target = first.and_then(|p| s.files.iter().find(|f| f.rel == p).map(|f| ((s.id, f.file_id), s.key(f))));
         if let Some((id, key)) = target.filter(|_| play && self.playing.is_none()) {
@@ -1644,7 +1719,10 @@ impl Core {
             .iter()
             .find(|s| s.id == next.0)
             .and_then(|s| s.files.iter().find(|f| f.file_id == next.1))
-            .map(|f| f.name.clone())
+            .map(|f| match ep_tag(f.season, f.number) {
+                Some(tag) => format!("{tag}  \u{00B7}  {}", f.name),
+                None => f.name.clone(),
+            })
             .unwrap_or_default();
         self.next_card = 1;
         self.next_title = title.clone();
@@ -1819,21 +1897,21 @@ impl Core {
                                 rel: f.relative_filename.clone(),
                                 len: f.len,
                                 number: None,
+                                season: None,
+                                special: false,
                                 offset: f.offset_in_torrent,
                             })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                for f in &mut files {
-                    f.number = episode_number(&f.name);
-                }
-                files.sort_by(|a, b| natural_cmp(&a.rel.to_string_lossy(), &b.rel.to_string_lossy()));
+                number_files(&mut files);
                 if !files.iter().any(|f| f.video) {
                     s.error = Some("This torrent has no video files. Remove it and add another one.".into());
                 }
                 s.webseed |= h.with_metadata(|m| m.torrent_bytes.windows(10).any(|w| w == b"8:url-list")).unwrap_or(false);
                 s.piece_len = h.with_metadata(|m| m.lengths().default_piece_length() as u64).unwrap_or(0);
                 s.all = files;
+                s.reskip();
                 s.select();
                 self.registry.lock().unwrap().insert(s.id, h.clone());
                 s.handle = Some(h);
@@ -2309,17 +2387,8 @@ impl Core {
             window.insert(p);
         }
         if !self.hold_prefetch() {
-            let mut n = 0;
-            for e in pending.iter().skip(start) {
-                if n > self.settings.prefetch {
-                    break;
-                }
-                if self.paused_eps.contains(&e.1) && Some(e.0) != self.playing {
-                    continue;
-                }
-                window.insert(e.0);
-                n += 1;
-            }
+            let held = |i: usize| self.paused_eps.contains(&pending[i].1) && Some(pending[i].0) != self.playing;
+            window.extend(playlist_window(&pending, start, self.settings.prefetch, held).iter().map(|e| e.0));
             for e in &pending {
                 if self.pinned.contains(&e.1) && !self.paused_eps.contains(&e.1) {
                     window.insert(e.0);
@@ -2337,7 +2406,12 @@ impl Core {
         for i in 0..self.sources.len() {
             let s = &self.sources[i];
             let Some(h) = s.handle.clone() else { continue };
-            let want: HashSet<usize> = window.iter().filter(|e| e.0 == s.id).map(|e| e.1).chain(s.extras()).collect();
+            let mut want: HashSet<usize> = window.iter().filter(|e| e.0 == s.id).map(|e| e.1).collect();
+            // subtitles and other extra files wait with their torrent: nothing of a torrent
+            // downloads before the window reaches it
+            if !want.is_empty() || self.disk.get(&s.id).copied().unwrap_or(0) > 0 {
+                want.extend(s.extras());
+            }
             if s.applied.as_ref() != Some(&want) {
                 match self.session.update_only_files(&h, &want).await {
                     Ok(()) => self.sources[i].applied = Some(want),
@@ -2433,6 +2507,8 @@ impl Core {
                             name: f.rel.to_string_lossy().replace('\\', "/"),
                             size: f.len,
                             number: f.number,
+                            season: f.season,
+                            special: f.special,
                             video: f.video,
                             checked: s.is_included(f),
                         })
@@ -2452,13 +2528,12 @@ impl Core {
             v.peers += peers;
             let mut remaining = 0;
             let mut skipped = 0;
+            let waits = !s.local && s.handle.is_some() && !s.fresh && !s.paused && !window.iter().any(|e| e.0 == s.id);
             let kept = self.kept(s);
             let mut src_have = 0u64;
             let uploaded = stats.as_ref().map(|st| st.uploaded_bytes).unwrap_or(0);
             let up_bps = stats.as_ref().and_then(|st| st.live.as_ref()).map(|l| l.upload_speed.mbps * 1024.0 * 1024.0).unwrap_or(0.0);
             v.uploaded += uploaded;
-            let rels: Vec<String> = s.files.iter().map(|f| f.rel.to_string_lossy().into_owned()).collect();
-            let seasons = !s.local && seasons_clear(rels.iter().map(String::as_str));
             for f in &s.files {
                 let key = s.key(f);
                 let id = (s.id, f.file_id);
@@ -2493,6 +2568,8 @@ impl Core {
                         EpState::Ready
                     } else if selected {
                         EpState::Downloading
+                    } else if waits {
+                        EpState::Waiting
                     } else {
                         EpState::Queued
                     }
@@ -2507,7 +2584,7 @@ impl Core {
                     path: Path::new(&s.dir).join(&f.rel).to_string_lossy().into_owned(),
                     progress,
                     resume: self.resume.get(&key).copied().unwrap_or(0.0),
-                    season: if seasons { season_of(&f.rel.to_string_lossy()) } else { None },
+                    season: f.season,
                     dur: self.durations.get(&key).copied().unwrap_or(0.0),
                     local: s.local,
                 });
@@ -2533,6 +2610,7 @@ impl Core {
                 every_from: s.every_from.clone(),
                 every_to: s.every_to.clone(),
                 every_now: s.everything && every_runs(local_minutes(), &s.every_from, &s.every_to),
+                waiting: waits && remaining > 0,
                 wanted: s.applied.as_ref().map(|w| w.len()).unwrap_or(0),
                 avg_dur: {
                     let known: Vec<f64> = s.files.iter().filter_map(|f| self.durations.get(&s.key(f)).copied()).collect();
@@ -3824,7 +3902,15 @@ impl Core {
                 self.mpv_send(json!(["show-text", text.clone(), 6000]));
                 self.clip_note = text;
             }
-            Msg::Filler(res) => {
+            Msg::Filler(mut res) => {
+                // the site counts episodes from the first one on: in a torrent with seasons the
+                // numbers become season and episode by position
+                if let Some((text, count)) = self.sources.iter().find(|s| s.id == res.src).filter(|_| res.ok).and_then(|s| abs_to_pairs(&res.text, &s.all)) {
+                    res.note = format!(
+                        "The page counts episodes from the first one on. Here each number was turned into season and episode by its place in this torrent's list of {count} episodes. Check the list before you use it."
+                    );
+                    res.text = text;
+                }
                 if self.test_bg {
                     let _ = std::fs::write(self.paths.data_dir.join("filler-test.txt"), format!("{} {} {}", res.ok, res.url, res.text));
                 }
@@ -4019,17 +4105,21 @@ impl Core {
                 Cmd::SkipFiller(id) => {
                     if self.playing != Some(id) {
                         let key = self.key_of(id);
-                        let number = self
-                            .sources
-                            .iter()
-                            .find(|s| s.id == id.0)
-                            .and_then(|s| s.files.iter().find(|f| f.file_id == id.1))
-                            .and_then(|f| f.number);
+                        // "S2:5" in a torrent with seasons, the plain number elsewhere
+                        let number = self.sources.iter().find(|s| s.id == id.0).and_then(|s| {
+                            let f = s.files.iter().find(|f| f.file_id == id.1)?;
+                            let multi = s.all.iter().any(|f| f.video && f.season.is_some_and(|n| n > 0));
+                            match (f.season, f.number) {
+                                (Some(se), Some(n)) if se > 0 => Some(format!("S{se}:{n}")),
+                                (_, Some(n)) if !multi && !f.special => Some(n.to_string()),
+                                _ => None,
+                            }
+                        });
                         match (number, key) {
                             (Some(n), _) => {
                                 if let Some(s) = self.sources.iter_mut().find(|s| s.id == id.0) {
-                                    s.skip = if s.skip.trim().is_empty() { n.to_string() } else { format!("{}, {n}", s.skip.trim()) };
-                                    s.skip_set = parse_skip(&s.skip);
+                                    s.skip = if s.skip.trim().is_empty() { n } else { format!("{}, {n}", s.skip.trim()) };
+                                    s.reskip();
                                 }
                                 self.persist();
                             }
@@ -4093,8 +4183,8 @@ impl Core {
                 }
                 Cmd::SetSkip(id, text) => {
                     if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
-                        s.skip_set = parse_skip(&text);
                         s.skip = text;
+                        s.reskip();
                     }
                     self.persist();
                     self.tick().await;
@@ -4633,56 +4723,102 @@ fn audio_filters(s: &Settings) -> String {
     if f.is_empty() { String::new() } else { format!("lavfi=[{}]", f.join(",")) }
 }
 
-/// "26, 97, 101-106" -> {26, 97, 101, ..., 106}
-fn parse_skip(text: &str) -> HashSet<u32> {
-    let mut out = HashSet::new();
+/// One entry of the filler text: "26" -> (None, 26, 26), "101-106" -> (None, 101, 106),
+/// "S2:5-7" -> (Some(2), 5, 7).
+fn parse_skip(text: &str) -> Vec<(Option<u32>, u32, u32)> {
+    let mut out = Vec::new();
     for tok in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
-        let tok = tok.trim().trim_start_matches('#');
-        if let Some((a, b)) = tok.split_once('-') {
-            if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
-                if a <= b && b - a <= 5000 {
-                    out.extend(a..=b);
-                }
-            }
-        } else if let Ok(n) = tok.parse::<u32>() {
-            out.insert(n);
+        let tok = tok.trim().trim_start_matches('#').to_lowercase();
+        let (season, rest) = match tok.strip_prefix('s').and_then(|t| t.split_once([':', 'e'])) {
+            Some((s, rest)) => match s.parse::<u32>() {
+                Ok(s) => (Some(s), rest.to_string()),
+                Err(_) => continue,
+            },
+            None => (None, tok.clone()),
+        };
+        let range = match rest.split_once('-') {
+            Some((a, b)) => a.trim().parse::<u32>().ok().zip(b.trim().parse::<u32>().ok()),
+            None => rest.parse::<u32>().ok().map(|n| (n, n)),
+        };
+        if let Some((a, b)) = range.filter(|(a, b)| a <= b && b - a <= 5000) {
+            out.push((season, a, b));
         }
     }
     out
 }
 
-/// Best-effort episode number from a file name.
-fn episode_number(name: &str) -> Option<u32> {
-    use regex::Regex;
-    use std::sync::LazyLock;
-    static SE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)s\d{1,2}[ ._-]?e(\d{1,4})").unwrap());
-    static EP: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z])(?:episode|ep|e)[ ._-]*(\d{1,4})(?:[^\d]|$)").unwrap());
-    static DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" - (\d{1,4})(?:v\d)?(?:[^\d]|$)").unwrap());
-    static NUM: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,4})(?:v\d)?(?:[^a-z0-9]|$)").unwrap());
-
-    // drop extension and [group] / (info) tags
-    let stem = name.rsplit_once('.').map(|x| x.0).unwrap_or(name);
-    let mut clean = String::new();
-    let mut depth = 0;
-    for c in stem.chars() {
-        match c {
-            '[' | '(' => depth += 1,
-            ']' | ')' => {
-                depth = (depth - 1).max(0);
-                clean.push(' ');
-            }
-            _ if depth == 0 => clean.push(c),
-            _ => {}
+/// File ids of the filler episodes. "S2:5-7" means season 2, episodes 5 to 7. A plain number
+/// is the episode number; in a torrent with two or more seasons it is the place in the whole
+/// list instead (the first episode of the first season is 1), as filler lists count.
+fn skip_ids(text: &str, files: &[EpFile]) -> HashSet<usize> {
+    let multi = files.iter().any(|f| f.video && f.season.is_some_and(|s| s > 0));
+    let numbered: Vec<&EpFile> = files.iter().filter(|f| f.video && !f.special).collect();
+    let mut out = HashSet::new();
+    for (season, a, b) in parse_skip(text) {
+        let inside = |f: &&EpFile| f.number.is_some_and(|n| n >= a && n <= b);
+        match season {
+            Some(s) => out.extend(numbered.iter().copied().filter(|f| f.season == Some(s)).filter(inside).map(|f| f.file_id)),
+            None if multi => out.extend((a.max(1)..=b).filter_map(|n| numbered.get(n as usize - 1)).map(|f| f.file_id)),
+            None => out.extend(files.iter().filter(inside).map(|f| f.file_id)),
         }
     }
-    let cap = |re: &Regex| re.captures(&clean).and_then(|c| c[1].parse::<u32>().ok());
-    cap(&SE).or_else(|| cap(&EP)).or_else(|| cap(&DASH)).or_else(|| {
-        NUM.captures_iter(&clean)
-            .filter_map(|c| c[1].parse::<u32>().ok())
-            .find(|n| ![264, 265, 480, 540, 576, 720, 1080, 2160].contains(n))
-    })
+    out
+}
+
+/// For a torrent with two or more seasons: the plain numbers of a filler list as "S1:26, S2:5-7",
+/// each number taken as a place in the ordered episode list. Also returns how many episodes that
+/// list has. None for a torrent without seasons.
+fn abs_to_pairs(text: &str, files: &[EpFile]) -> Option<(String, usize)> {
+    if !files.iter().any(|f| f.video && f.season.is_some_and(|s| s > 0)) {
+        return None;
+    }
+    let numbered: Vec<&EpFile> = files.iter().filter(|f| f.video && !f.special).collect();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for (season, a, b) in parse_skip(text) {
+        match season {
+            Some(s) => pairs.extend((a..=b).map(|n| (s, n))),
+            None => pairs.extend((a.max(1)..=b).filter_map(|n| numbered.get(n as usize - 1)).filter_map(|f| f.season.zip(f.number))),
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < pairs.len() {
+        let mut j = i;
+        while j + 1 < pairs.len() && pairs[j + 1] == (pairs[j].0, pairs[j].1 + 1) {
+            j += 1;
+        }
+        out.push(if j > i { format!("S{}:{}-{}", pairs[i].0, pairs[i].1, pairs[j].1) } else { format!("S{}:{}", pairs[i].0, pairs[i].1) });
+        i = j + 1;
+    }
+    Some((out.join(", "), numbered.len()))
+}
+
+/// Gives every file its season and episode and puts the list in playing order. With two or more
+/// seasons the order is season, then episode, and a file without a season counts as a special.
+/// Specials come last. A torrent that holds only specials is an ordinary list.
+fn number_files(files: &mut [EpFile]) {
+    for f in files.iter_mut() {
+        let p = parse_episode(&f.rel.to_string_lossy());
+        (f.number, f.season, f.special) = (p.episode, p.season, p.special);
+    }
+    let seasons: HashSet<u32> = files.iter().filter(|f| f.video && !f.special).filter_map(|f| f.season).collect();
+    let multi = seasons.len() >= 2;
+    let only_specials = files.iter().filter(|f| f.video).all(|f| f.special);
+    for f in files.iter_mut() {
+        if only_specials {
+            (f.season, f.special) = (None, false);
+        } else if multi && f.season.is_none() {
+            (f.season, f.special) = (Some(0), true);
+        } else if !multi && !f.special {
+            f.season = None;
+        }
+    }
+    files.sort_by(|a, b| {
+        let key = |f: &EpFile| (f.special, if multi { f.season.unwrap_or(0) } else { 0 }, if multi && !f.special { f.number.unwrap_or(u32::MAX) } else { 0 });
+        key(a).cmp(&key(b)).then_with(|| natural_cmp(&a.rel.to_string_lossy(), &b.rel.to_string_lossy()))
+    });
 }
 
 #[cfg(test)]
@@ -4696,8 +4832,8 @@ mod tests {
         assert_eq!(episode_number("Naruto 135 The Promise.mkv"), Some(135));
         assert_eq!(episode_number("Naruto.Ep.007.1080p.mkv"), Some(7));
         assert_eq!(episode_number("026. Special Report.mkv"), Some(26));
-        let s = parse_skip("26, 97 101-103;#5");
-        assert!(s.contains(&26) && s.contains(&102) && s.contains(&5) && s.len() == 6);
+        assert_eq!(parse_skip("26, 97 101-103;#5"), vec![(None, 26, 26), (None, 97, 97), (None, 101, 103), (None, 5, 5)]);
+        assert_eq!(parse_skip("S2:5-7, s3:1, S01E04, x, 9-3"), vec![(Some(2), 5, 7), (Some(3), 1, 1), (Some(1), 4, 4)]);
     }
 
     #[test]
@@ -4779,6 +4915,96 @@ mod tests {
         assert_eq!(cfg.outro_text(), "last 1:45");
     }
 
+    fn ep_files(rels: &[&str]) -> Vec<EpFile> {
+        let mut files: Vec<EpFile> = rels
+            .iter()
+            .enumerate()
+            .map(|(i, rel)| EpFile { file_id: i, video: rel.ends_with(".mkv"), name: rel.rsplit('/').next().unwrap().to_string(), rel: PathBuf::from(rel), len: 1, number: None, season: None, special: false, offset: 0 })
+            .collect();
+        number_files(&mut files);
+        files
+    }
+
+    #[test]
+    fn seasons_order_filler_and_next() {
+        // listed as a torrent may list them: by name, specials first, season 2 before the end of season 1
+        let files = ep_files(&[
+            "Specials/Show - OVA 1.mkv",
+            "Season 2/Show - s02e02.mkv",
+            "Season 2/Show - s02e01.mkv",
+            "Season 1/Show - s01e32.mkv",
+            "Season 1/Show - s01e02.mkv",
+            "Season 1/Show - s01e10.mkv",
+            "Season 2/Show - s02e01.srt",
+            "Show - Trailer.mkv",
+        ]);
+        let got: Vec<(Option<u32>, Option<u32>, bool)> = files.iter().filter(|f| f.video).map(|f| (f.season, f.number, f.special)).collect();
+        assert_eq!(got, vec![
+            (Some(1), Some(2), false),
+            (Some(1), Some(10), false),
+            (Some(1), Some(32), false),
+            (Some(2), Some(1), false),
+            (Some(2), Some(2), false),
+            (Some(0), None, true),
+            (Some(0), Some(1), true),
+        ]);
+        // specials are not chosen unless ticked
+        let chosen = |f: &EpFile| f.video && !f.special;
+        assert_eq!(files.iter().filter(|f| chosen(f)).count(), 5);
+        // a range across the season border, as the Add dialog selects: S1 E10 to S2 E1
+        let pair = |f: &EpFile| if f.special { None } else { f.season.zip(f.number) };
+        let range: Vec<(u32, u32)> = files.iter().filter(|f| f.video).filter_map(pair).filter(|p| *p >= (1, 10) && *p <= (2, 1)).collect();
+        assert_eq!(range, vec![(1, 10), (1, 32), (2, 1)]);
+        // next after the last episode of season 1 is S2 E1
+        let order: Vec<EpId> = files.iter().filter(|f| chosen(f)).map(|f| (7, f.file_id)).collect();
+        let pending: HashSet<EpId> = order.iter().copied().collect();
+        let id_of = |s: u32, n: u32| files.iter().find(|f| f.video && f.season == Some(s) && f.number == Some(n)).map(|f| (7usize, f.file_id));
+        assert_eq!(next_after(&order, &pending, id_of(1, 32)), id_of(2, 1));
+        assert_eq!(next_after(&order, &pending, id_of(2, 2)), None);
+        // filler: season pairs, and plain numbers as places in the whole list
+        let names = |ids: HashSet<usize>| {
+            let mut v: Vec<(u32, u32)> = files.iter().filter(|f| ids.contains(&f.file_id)).filter_map(|f| f.season.zip(f.number)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(names(skip_ids("S2:1-2, S1:10", &files)), vec![(1, 10), (2, 1), (2, 2)]);
+        assert_eq!(names(skip_ids("2, 4-5, 99", &files)), vec![(1, 10), (2, 1), (2, 2)]);
+        assert_eq!(abs_to_pairs("2, 3-5, 99", &files), Some(("S1:10, S1:32, S2:1-2".to_string(), 5)));
+        // one season: plain numbers are episode numbers, as before
+        let one = ep_files(&["Show - 01.mkv", "Show - 02.mkv", "Show - 10.mkv", "Show - OVA 1.mkv"]);
+        assert_eq!(one.iter().map(|f| (f.season, f.number, f.special)).collect::<Vec<_>>(), vec![(None, Some(1), false), (None, Some(2), false), (None, Some(10), false), (Some(0), Some(1), true)]);
+        assert_eq!(skip_ids("10", &one).len(), 1);
+        assert_eq!(abs_to_pairs("10", &one), None);
+        // a torrent of specials only is an ordinary list
+        let movies = ep_files(&["Movies/Show the Movie 2.mkv", "Movies/Show the Movie 1.mkv"]);
+        assert_eq!(movies.iter().map(|f| (f.season, f.number, f.special)).collect::<Vec<_>>(), vec![(None, Some(1), false), (None, Some(2), false)]);
+    }
+
+    #[test]
+    fn one_window_over_two_torrents() {
+        // torrent 0 has 3 episodes left, torrent 1 has 500; the window is the current one and the next 4
+        let order = |a: usize| (0..a).map(|f| (0usize, f)).chain((0..500).map(|f| (1usize, f))).collect::<Vec<_>>();
+        let of = |w: &[(usize, usize)], src: usize| w.iter().filter(|e| e.0 == src).map(|e| e.1).collect::<Vec<_>>();
+        let w = playlist_window(&order(3), 0, 4, |_| false);
+        assert_eq!((of(&w, 0), of(&w, 1)), (vec![0, 1, 2], vec![0, 1]));
+        // playing the last episode of the first torrent: it and the next 4 of the second
+        let w = playlist_window(&order(3), 2, 4, |_| false);
+        assert_eq!((of(&w, 0), of(&w, 1)), (vec![2], vec![0, 1, 2, 3]));
+        // more than 4 left after the current one: the second torrent gets nothing
+        for left in [5, 6, 40] {
+            assert!(of(&playlist_window(&order(left), 0, 4, |_| false), 1).is_empty(), "{left} left");
+        }
+        // exactly 5 left and the first one plays: still nothing; one episode later, the first of torrent 1
+        assert_eq!(of(&playlist_window(&order(5), 1, 4, |_| false), 1), vec![0]);
+        // a paused episode does not use up a place
+        let w = playlist_window(&order(5), 0, 4, |i| i == 1);
+        assert_eq!((of(&w, 0), of(&w, 1)), (vec![0, 2, 3, 4], vec![0]));
+        // playing in the second torrent by hand: the window is there, the first torrent has nothing
+        let w = playlist_window(&order(3), 3 + 10, 4, |_| false);
+        assert_eq!((of(&w, 0), of(&w, 1)), (vec![], vec![10, 11, 12, 13, 14]));
+        assert!(playlist_window(&order(0)[..0], 0, 4, |_| false).is_empty());
+    }
+
     #[test]
     fn shortcuts_are_bound() {
         let conf = include_str!("../assets/portable_config/input.conf");
@@ -4851,7 +5077,7 @@ mod tests {
         assert_eq!(clean_show_name("[Group] Naruto (2002) - Complete 480p Dual Audio"), "Naruto");
         assert_eq!(clean_show_name("One.Piece.S01.1080p"), "One Piece");
         // the list goes into the skip field as it is
-        assert!(parse_skip("26, 97, 101-106").contains(&103));
+        assert!(parse_skip("26, 97, 101-106").contains(&(None, 101, 106)));
     }
 
     #[test]
@@ -4924,14 +5150,31 @@ mod tests {
 
     #[test]
     fn seasons_and_clip_names() {
-        assert_eq!(season_of("Show/Season 2/Show - 05.mkv"), Some(2));
-        assert_eq!(season_of("Show.S01E02.1080p.mkv"), Some(1));
-        assert_eq!(season_of("show s03e10.mkv"), Some(3));
-        assert_eq!(season_of("Naruto - 012 - Battle on the Bridge.mkv"), None);
-        assert_eq!(season_of("Samurai Seven - 05.mkv"), None);
-        assert!(seasons_clear(["A S01E01.mkv", "A S02E01.mkv"].into_iter()));
-        assert!(!seasons_clear(["A S01E01.mkv", "A S01E02.mkv"].into_iter())); // one season: one list
-        assert!(!seasons_clear(["A S01E01.mkv", "Extras/interview.mkv"].into_iter())); // not every file: one list
+        let pe = |p: &str| {
+            let e = parse_episode(p);
+            (e.season, e.episode, e.special)
+        };
+        assert_eq!(pe("Show/Season 2/Show - 05.mkv"), (Some(2), Some(5), false));
+        assert_eq!(pe("Show.S01E02.1080p.mkv"), (Some(1), Some(2), false));
+        assert_eq!(pe("show s03e10.mkv"), (Some(3), Some(10), false));
+        assert_eq!(pe("Season 1/Show - s01e32.mkv"), (Some(1), Some(32), false));
+        assert_eq!(pe("Season 2\\Show - s02e01.mkv"), (Some(2), Some(1), false));
+        assert_eq!(pe("[Group] Show S2 - 05 [1080p].mkv"), (Some(2), Some(5), false));
+        assert_eq!(pe("Show 2nd Season - 07.mkv"), (Some(2), Some(7), false));
+        assert_eq!(pe("Show/S3/12.mkv"), (Some(3), Some(12), false));
+        assert_eq!(pe("Show Season 4 Episode 9.mkv"), (Some(4), Some(9), false));
+        assert_eq!(pe("Naruto - 012 - Battle on the Bridge.mkv"), (None, Some(12), false));
+        assert_eq!(pe("Samurai Seven - 05.mkv"), (None, Some(5), false));
+        assert_eq!(pe("026. Special Report.mkv"), (None, Some(26), false));
+        // specials
+        assert_eq!(pe("Show/Season 0/Show - 01.mkv"), (Some(0), Some(1), true));
+        assert_eq!(pe("Show S00E03.mkv"), (Some(0), Some(3), true));
+        assert_eq!(pe("Specials/Show - Recap.mkv"), (Some(0), None, true));
+        assert_eq!(pe("Show/OVA/Show - 02.mkv"), (Some(0), Some(2), true));
+        assert_eq!(pe("Movies/Show the Movie 1.mkv"), (Some(0), Some(1), true));
+        assert_eq!(pe("Show - OVA 2.mkv"), (Some(0), Some(2), true));
+        assert_eq!(pe("Season 1/Show S01E05 Nova.mkv"), (Some(1), Some(5), false));
+        assert_eq!((ep_tag(Some(2), Some(1)).as_deref(), ep_tag(Some(0), Some(1)), ep_tag(None, Some(4))), (Some("S2 E1"), None, None));
         assert_eq!(clip_name("Show - 01.mkv", 83.2, 105.0), "Show - 01 0.01.23-0.01.45.mkv");
         assert_eq!(clip_name("a:b?.mkv", 0.0, 3700.0), "a_b_ 0.00.00-1.01.40.mkv");
     }

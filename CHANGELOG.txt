@@ -1,6 +1,16 @@
 Torrent Queue Player - changes
 ==============================
 
+1.8.1 (2026-12-13)
+
+- A torrent behind another one in the playlist waits for its turn. Nothing of it downloads, not even its subtitle files, until playback comes within the episodes kept ahead. Its card and its episodes say "Waiting for its turn". "Download now" on an episode and "Download everything" start it earlier.
+- Add torrent: the total size is plain text. A note says how many episodes are on disk at a time and about how much that is. A red line shows only when the episodes that download first do not fit above the free-space limit. The torrent can be added in every case.
+- Seasons: one reader for season and episode (S02E05, "S2 - 05", "Season 2" or "2nd Season" in a name or folder, folder "S2"). In a torrent with two or more seasons the order is season, then episode. The label is "S2 E1" in the Add dialog, the playlist, the header and the next-episode card. Torrents with one season look as before.
+- Add torrent with seasons: the range is "From S1 E1 to S2 E10". "Only this range" and "Start from" work on season and episode. Each season has a heading with its episode count and size. The box in the heading ticks the whole season, and a click on the heading folds it.
+- Specials (Season 0, folders Specials, OVA, OAD, Movies or Extras, "OVA" in the name): listed after the seasons under "Specials", and not ticked at first. A torrent added earlier loses its specials from the playlist until they are ticked under Files.
+- Filler with seasons: write "S2:5-7, S3:1". A plain number counts from the first episode of the first season. A fetched filler list is turned into season and episode by position, and the app says so before the list is used.
+- Header: the episode title is cut with an ellipsis before the figures on the right. Below a window width of 1000 px the "used" figure is left out.
+
 1.8.0 (2026-12-12)
 
 - Updates: the app asks GitHub for a newer release at start (Options, About: "Check for updates at start", on at first) and on the "Check for updates" button. A note under the header offers Update or Later. Update downloads the release zip from GitHub, checks it against its published SHA-256, and replaces the app's own files (the exe, mpv, shaders, LICENSES.txt, CHANGELOG.txt, icon.ico). The folders data, downloads and clips and all other files stay untouched. Then the app starts again. When the check or a copy fails, the version in use stays. "Install updates without asking" (off at first) installs while nothing plays. A release without a SHA-256 file is not installed; the note opens the Releases page instead.

@@ -437,54 +437,89 @@ pub struct DayStat {
     pub eps: u32,
 }
 
-/// Season number from a file path, read only from "S01E02" or a "Season 2" folder or name part.
-pub fn season_of(path: &str) -> Option<u32> {
-    let lower = path.to_lowercase();
-    let b = lower.as_bytes();
-    let digits = |from: usize| -> (u32, usize) {
-        let mut n = 0u32;
-        let mut i = from;
-        while i < b.len() && b[i].is_ascii_digit() && i - from < 3 {
-            n = n * 10 + (b[i] - b'0') as u32;
-            i += 1;
-        }
-        (n, i - from)
-    };
-    if let Some(at) = lower.find("season") {
-        let mut i = at + 6;
-        while i < b.len() && matches!(b[i], b' ' | b'_' | b'.' | b'-') {
-            i += 1;
-        }
-        let (n, len) = digits(i);
-        if len > 0 {
-            return Some(n);
-        }
-    }
-    for i in 0..b.len() {
-        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-        if b[i] == b's' && boundary {
-            let (n, len) = digits(i + 1);
-            if len > 0 && b.get(i + 1 + len) == Some(&b'e') && b.get(i + 2 + len).is_some_and(|c| c.is_ascii_digit()) {
-                return Some(n);
-            }
-        }
-    }
-    None
+/// Season and episode of one file, read from its path inside the torrent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EpNum {
+    /// From "S02E05", "S2 - 05", "Season 2" or "2nd Season" in the name or in a folder name, or a
+    /// folder "S2". Specials have season 0.
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    /// Season 0, a folder "Specials", "OVA", "OAD", "Movies" or "Extras", or "OVA" / "OAD" in the name.
+    pub special: bool,
 }
 
-/// Seasons are shown only when every file has one and there are at least two different ones.
-pub fn seasons_clear<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    for p in paths {
-        match season_of(p) {
-            Some(n) => {
-                seen.insert(n);
-            }
-            None => return false,
+/// The one parser for season and episode. Every list, label and range in the app uses it.
+pub fn parse_episode(path: &str) -> EpNum {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static SE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})[ ._-]?e\d").unwrap());
+    static S_DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])s(\d{1,2}) +- +(\d{1,4})(?:v\d)?(?:[^\d]|$)").unwrap());
+    static SEASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)season[ ._]*(\d{1,2})(?:[^\d]|$)").unwrap());
+    static NTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,2})(?:st|nd|rd|th)[ ._-]*season").unwrap());
+    static S_DIR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^s(\d{1,2})$").unwrap());
+    static SPECIAL_DIR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:specials?|ovas?|oads?|oavs?|movies?|extras?)(?:[^a-z]|$)").unwrap());
+    static SPECIAL_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:ova|oad|oav)(?:[^a-z]|$)").unwrap());
+    let norm = path.replace('\\', "/");
+    let mut parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    let name = parts.pop().unwrap_or("");
+    let num = |c: regex::Captures, i: usize| c[i].parse::<u32>().ok();
+    let mut episode = episode_number(name);
+    let mut season = SE.captures(name).and_then(|c| num(c, 1));
+    if season.is_none() {
+        if let Some(c) = S_DASH.captures(name) {
+            episode = c[2].parse().ok();
+            season = num(c, 1);
         }
     }
-    seen.len() >= 2
+    let in_name = season.is_some();
+    let named = |text: &str| NTH.captures(text).or_else(|| SEASON.captures(text)).and_then(|c| num(c, 1));
+    season = season.or_else(|| named(name)).or_else(|| parts.iter().rev().copied().find_map(|dir| named(dir).or_else(|| S_DIR.captures(dir).and_then(|c| num(c, 1)))));
+    let special = season == Some(0) || parts.iter().any(|d| SPECIAL_DIR.is_match(d)) || (!in_name && SPECIAL_NAME.is_match(name));
+    EpNum { season: if special { Some(0) } else { season }, episode, special }
 }
+
+/// "S2 E1" for an episode of a torrent with two or more seasons; None for every other file.
+pub fn ep_tag(season: Option<u32>, number: Option<u32>) -> Option<String> {
+    match (season, number) {
+        (Some(s), Some(n)) if s > 0 => Some(format!("S{s} E{n}")),
+        _ => None,
+    }
+}
+
+/// Best-effort episode number from a file name.
+pub fn episode_number(name: &str) -> Option<u32> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static SE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)s\d{1,2}[ ._-]?e(\d{1,4})").unwrap());
+    static EP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z])(?:episode|ep|e)[ ._-]*(\d{1,4})(?:[^\d]|$)").unwrap());
+    static DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" - (\d{1,4})(?:v\d)?(?:[^\d]|$)").unwrap());
+    static NUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,4})(?:v\d)?(?:[^a-z0-9]|$)").unwrap());
+
+    // drop extension and [group] / (info) tags
+    let stem = name.rsplit_once('.').map(|x| x.0).unwrap_or(name);
+    let mut clean = String::new();
+    let mut depth = 0;
+    for c in stem.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => {
+                depth = (depth - 1).max(0);
+                clean.push(' ');
+            }
+            _ if depth == 0 => clean.push(c),
+            _ => {}
+        }
+    }
+    let cap = |re: &Regex| re.captures(&clean).and_then(|c| c[1].parse::<u32>().ok());
+    cap(&SE).or_else(|| cap(&EP)).or_else(|| cap(&DASH)).or_else(|| {
+        NUM.captures_iter(&clean)
+            .filter_map(|c| c[1].parse::<u32>().ok())
+            .find(|n| ![264, 265, 480, 540, 576, 720, 1080, 2160].contains(n))
+    })
+}
+
 
 /// What the user chose for one network adapter, by its Windows name.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -597,6 +632,8 @@ pub struct FillerResult {
     pub ok: bool,
     /// Episode list ("26, 97, 101-106") or what went wrong.
     pub text: String,
+    /// Said under the list: how its numbers were turned into season and episode.
+    pub note: String,
 }
 
 /// "[Group] Naruto (2002) - Complete 480p Dual Audio" -> "Naruto": a first guess the user can correct.
@@ -1001,6 +1038,9 @@ pub struct SrcView {
     pub every_from: String,
     pub every_to: String,
     pub every_now: bool,
+    /// No episode of this torrent is in the download window: it downloads nothing until the
+    /// window reaches it.
+    pub waiting: bool,
     /// Files in the download selection now.
     pub wanted: usize,
 }
@@ -1254,6 +1294,8 @@ pub enum EpState {
     Downloading,
     #[default]
     Queued,
+    /// Its torrent has no episode in the download window yet: nothing of it downloads.
+    Waiting,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1312,7 +1354,10 @@ pub struct ChooseFile {
     pub name: String,
     pub size: u64,
     pub number: Option<u32>,
+    /// Some(n) in a torrent with two or more seasons, Some(0) for a special, else None.
+    pub season: Option<u32>,
+    pub special: bool,
     pub video: bool,
-    /// Current choice (video files by default).
+    /// Current choice (episodes by default, specials not).
     pub checked: bool,
 }

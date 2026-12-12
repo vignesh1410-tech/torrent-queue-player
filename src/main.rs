@@ -442,6 +442,7 @@ fn group_row(ui: &mut egui::Ui, v: &View, src: usize, season: Option<u32>, folde
         info += &format!("  \u{00B7}  about {} left", fmt_dur(left));
     }
     let name = match season {
+        Some(0) => "Specials".to_string(),
         Some(n) => format!("Season {n}"),
         None => source.map(|s| s.name.clone()).unwrap_or_default(),
     };
@@ -560,6 +561,11 @@ struct ChooseUi {
     filter: String,
     from: u32,
     to: u32,
+    /// Seasons of the range, for a torrent with two or more seasons.
+    from_s: u32,
+    to_s: u32,
+    /// Season headings that are folded (u32::MAX = the list without a season).
+    folded: HashSet<u32>,
     /// Row clicked last, for shift-click ranges.
     last: Option<usize>,
 }
@@ -1065,6 +1071,45 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, size: egui::Vec2, active: bool, en
 }
 
 /// One file line in the chooser: tick box, episode number, name, size. Returns true when clicked.
+/// Heading of one season in the file chooser: a tick box for the whole season, and a click on the
+/// rest of the row folds it. `state`: every file ticked, none, or (None) some. Returns (tick clicked, fold clicked).
+fn season_row(ui: &mut egui::Ui, label: &str, state: Option<bool>, folded: bool) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), egui::Sense::click());
+    let b = egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), vec2(16.0, 16.0));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), if resp.hovered() { WIDGET_HOVER } else { CARD_HI });
+        match state {
+            Some(false) => {
+                p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.5, TERT), egui::StrokeKind::Inside);
+            }
+            _ => {
+                p.rect_filled(b, CornerRadius::same(4), ACCENT);
+                let tick = Stroke::new(2.0, ON_ACCENT);
+                let c = b.center();
+                if state == Some(true) {
+                    p.line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x - 1.0, c.y + 3.0)], tick);
+                    p.line_segment([egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.5, c.y - 3.5)], tick);
+                } else {
+                    p.line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x + 4.0, c.y)], tick);
+                }
+            }
+        }
+        p.text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, label, TextStyle::Body.resolve(ui.style()), TEXT);
+        let c = egui::pos2(rect.right() - 14.0, rect.center().y);
+        let arrow = if folded {
+            vec![egui::pos2(c.x - 2.0, c.y - 4.5), egui::pos2(c.x + 3.0, c.y), egui::pos2(c.x - 2.0, c.y + 4.5)]
+        } else {
+            vec![egui::pos2(c.x - 4.5, c.y - 2.0), egui::pos2(c.x, c.y + 3.0), egui::pos2(c.x + 4.5, c.y - 2.0)]
+        };
+        p.add(egui::Shape::line(arrow, Stroke::new(1.5, MUTED)));
+    }
+    let on_box = resp.interact_pointer_pos().is_some_and(|pos| pos.x < rect.left() + 30.0);
+    let clicked = resp.clicked();
+    resp.on_hover_text("The box ticks or unticks the whole group. A click on the rest of the line folds or unfolds it.");
+    (clicked && on_box, clicked && !on_box)
+}
+
 fn choose_row(ui: &mut egui::Ui, f: &ChooseFile, on: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
@@ -1086,9 +1131,9 @@ fn choose_row(ui: &mut egui::Ui, f: &ChooseFile, on: bool) -> bool {
         let body = TextStyle::Body.resolve(ui.style());
         let mut x = rect.left() + 32.0;
         if f.video {
-            let n = f.number.map(|n| format!("E{n}")).unwrap_or_else(|| "\u{2013}".into());
+            let n = types::ep_tag(f.season, f.number).or_else(|| f.number.map(|n| format!("E{n}"))).unwrap_or_else(|| "\u{2013}".into());
             p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, n, small.clone(), MUTED);
-            x += 44.0;
+            x += if f.season.is_some() { 64.0 } else { 44.0 };
         }
         let size_w = 76.0;
         let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(rect.right() - size_w, rect.bottom()));
@@ -1525,6 +1570,8 @@ impl App {
 
     fn header(&mut self, ui: &mut egui::Ui, v: &View) {
         let bar = ui.max_rect();
+        // the room between the app name and the figures on the right: the centre text stays inside it
+        let mut mid = bar;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if icon_button(ui, Icon::Sliders, vec2(30.0, 30.0), self.settings.left_open, true)
@@ -1533,7 +1580,7 @@ impl App {
             {
                 self.settings.left_open = !self.settings.left_open;
             }
-            ui.label(semibold(APP_NAME, 13.5)).tip(format!("Torrent Queue Player {}, built {}.", env!("CARGO_PKG_VERSION"), env!("TQP_BUILD_TIME")));
+            mid.min.x = ui.label(semibold(APP_NAME, 13.5)).tip(format!("Torrent Queue Player {}, built {}.", env!("CARGO_PKG_VERSION"), env!("TQP_BUILD_TIME"))).rect.right() + 16.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if icon_button(ui, Icon::List, vec2(30.0, 30.0), self.settings.right_open, true)
@@ -1560,18 +1607,25 @@ impl App {
                     let gb = free as f64 / 1e9;
                     ui.label(RichText::new(format!("{gb:.1} GB free")).small().color(if gb < 5.0 { RED } else { TERT }));
                 }
-                if v.disk_used > 0 {
+                if v.disk_used > 0 && bar.width() >= 1000.0 {
                     ui.label(RichText::new(format!("{} used  \u{00B7}", fmt_size(v.disk_used))).small().color(TERT))
                         .tip("Disk space that all torrents take now. Parts of files that are not downloaded do not count.");
                 }
+                mid.max.x = ui.min_rect().left() - 16.0;
             });
         });
+        // centred in the window while that fits, else centred in the room that is left
+        let centre = |want: f32| {
+            let w = want.min(mid.width()).max(0.0);
+            let x = (bar.center().x - w / 2.0).clamp(mid.min.x, (mid.max.x - w).max(mid.min.x));
+            egui::Rect::from_min_size(egui::pos2(x, bar.center().y - 10.0), vec2(w, 20.0))
+        };
         let hint = take_hint();
         if self.jump.is_some() {
             let rect = egui::Rect::from_center_size(bar.center(), vec2(300.0, 28.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| self.jump_field(ui, v));
         } else if !hint.is_empty() {
-            let rect = egui::Rect::from_center_size(bar.center(), vec2((bar.width() - 640.0).max(160.0), 20.0));
+            let rect = centre((bar.width() - 640.0).max(160.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)), |ui| {
                 ui.add(egui::Label::new(RichText::new(hint).color(HELP)).truncate());
             });
@@ -1587,9 +1641,10 @@ impl App {
             } else {
                 String::new()
             };
-            let name = match e.number {
-                Some(n) => format!("Episode {n}  \u{00B7}  {}", e.name),
-                None => e.name.clone(),
+            let name = match (types::ep_tag(e.season, e.number), e.number) {
+                (Some(tag), _) => format!("{tag}  \u{00B7}  {}", e.name),
+                (None, Some(n)) => format!("Episode {n}  \u{00B7}  {}", e.name),
+                _ => e.name.clone(),
             };
             let mut job = egui::text::LayoutJob::default();
             let fmt = |color: Color32| egui::TextFormat { font_id: FontId::new(13.5, FontFamily::Proportional), color, ..Default::default() };
@@ -1604,8 +1659,7 @@ impl App {
             if !v.sleep_note.is_empty() {
                 job.append(&format!("   {}", v.sleep_note), 0.0, fmt(MUTED));
             }
-            let w = (bar.width() - 640.0).max(160.0);
-            let rect = egui::Rect::from_center_size(bar.center(), vec2(w, 20.0));
+            let rect = centre((bar.width() - 640.0).max(160.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)), |ui| {
                 ui.add(egui::Label::new(job).truncate());
             });
@@ -1704,7 +1758,7 @@ impl App {
     /// Centre of the window while nothing plays.
     fn idle_card(&mut self, ui: &mut egui::Ui, v: &View) {
         let next = v.episodes.iter().find(|e| {
-            matches!(e.state, EpState::Ready | EpState::Downloading | EpState::Queued | EpState::Paused)
+            matches!(e.state, EpState::Ready | EpState::Downloading | EpState::Queued | EpState::Waiting | EpState::Paused)
         });
         let can = next.is_some() && v.mpv_found;
         let mut play = false;
@@ -1724,9 +1778,10 @@ impl App {
             match next {
                 Some(e) => {
                     card_title(ui, "Up next");
-                    let title = match e.number {
-                        Some(n) => format!("Episode {n}"),
-                        None => "Next episode".to_string(),
+                    let title = match (types::ep_tag(e.season, e.number), e.number) {
+                        (Some(tag), _) => tag,
+                        (None, Some(n)) => format!("Episode {n}"),
+                        _ => "Next episode".to_string(),
                     };
                     ui.label(semibold(title, 20.0));
                     ui.add(egui::Label::new(RichText::new(e.name.as_str()).color(MUTED)).truncate());
@@ -1817,9 +1872,9 @@ impl App {
         if !st.init && c.ready {
             st.init = true;
             st.checked = c.files.iter().filter(|f| f.checked).map(|f| f.file_id).collect();
-            let nums = c.files.iter().filter(|f| f.video).filter_map(|f| f.number);
-            st.from = nums.clone().min().unwrap_or(1);
-            st.to = nums.max().unwrap_or(1);
+            let pairs = c.files.iter().filter(|f| f.video && !f.special).filter_map(|f| f.number.map(|n| (f.season.unwrap_or(0), n)));
+            (st.from_s, st.from) = pairs.clone().min().unwrap_or((0, 1));
+            (st.to_s, st.to) = pairs.max().unwrap_or((0, 1));
         }
         let outer = ui.max_rect();
         let size = vec2((outer.width() - 32.0).clamp(240.0, 680.0), (outer.height() - 32.0).clamp(200.0, 660.0));
@@ -1856,14 +1911,34 @@ impl App {
 
             let total: u64 = c.files.iter().map(|f| f.size).sum();
             let chosen: u64 = c.files.iter().filter(|f| st.checked.contains(&f.file_id)).map(|f| f.size).sum();
-            let over = v.free.is_some_and(|free| chosen > free);
             let mut info = format!("{} of {} files  \u{00B7}  {} of {}", st.checked.len(), c.files.len(), fmt_size(chosen), fmt_size(total));
             if let Some(free) = v.free {
                 info += &format!("  \u{00B7}  {} free", fmt_size(free));
             }
-            ui.label(RichText::new(info).small().color(if over { RED } else { MUTED })).on_hover_text(
-                "Episodes download a few at a time and are deleted after watching. The whole selection does not have to fit on the disk at once.",
-            );
+            ui.label(RichText::new(info).small().color(MUTED));
+            // what is on disk at one time: the episode that plays and the next ones, largest case
+            let kept = self.settings.prefetch + 1;
+            let sizes: Vec<u64> = c.files.iter().filter(|f| f.video && st.checked.contains(&f.file_id)).map(|f| f.size).collect();
+            let at_once = sizes.windows(kept.min(sizes.len()).max(1)).map(|w| w.iter().sum::<u64>()).max().unwrap_or(0);
+            let limit = (self.settings.min_free_gb * 1e9) as u64;
+            let room = v.free.map(|free| free.saturating_sub(limit));
+            if sizes.len() > kept {
+                let note = if self.settings.autodelete {
+                    format!("{} in total. Only {kept} episodes are on disk at a time (about {}). Watched episodes are deleted.", fmt_size(chosen), fmt_size(at_once))
+                } else {
+                    format!("{} in total. {kept} episodes download ahead (about {}). Watched episodes stay on disk, because \"Delete after watching\" is off.", fmt_size(chosen), fmt_size(at_once))
+                };
+                ui.add(egui::Label::new(RichText::new(note).small().color(MUTED)).wrap());
+            }
+            if let Some(room) = room.filter(|room| at_once > *room) {
+                let text = format!(
+                    "The episodes that download first need about {}. The drive has {} free above the limit of {} GB. The torrent can be added, and its downloads wait until there is room.",
+                    fmt_size(at_once),
+                    fmt_size(room),
+                    self.settings.min_free_gb
+                );
+                ui.add(egui::Label::new(RichText::new(text).small().color(RED)).wrap());
+            }
 
             let needle = st.filter.trim().to_lowercase();
             let shown = |f: &&ChooseFile| needle.is_empty() || f.name.to_lowercase().contains(&needle);
@@ -1881,27 +1956,50 @@ impl App {
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label(muted("Episodes"));
-                ui.add(egui::DragValue::new(&mut st.from).range(0..=99999).speed(0.2));
-                ui.label(muted("to"));
-                ui.add(egui::DragValue::new(&mut st.to).range(0..=99999).speed(0.2));
-                let in_range = |f: &ChooseFile, lo: u32, hi: u32| f.number.is_some_and(|n| n >= lo && n <= hi);
-                if ui.button("Only this range").on_hover_text("Ticks the episodes in this range and unticks the others.").clicked() {
+            // with two or more seasons the range is from one (season, episode) to another
+            let multi = c.files.iter().any(|f| f.video && f.season.is_some_and(|s| s > 0));
+            ui.horizontal_wrapped(|ui| {
+                if multi {
+                    ui.label(muted("From S"));
+                    ui.add(egui::DragValue::new(&mut st.from_s).range(1..=99).speed(0.05));
+                    ui.label(muted("E"));
+                    ui.add(egui::DragValue::new(&mut st.from).range(0..=99999).speed(0.2));
+                    ui.label(muted("to S"));
+                    ui.add(egui::DragValue::new(&mut st.to_s).range(1..=99).speed(0.05));
+                    ui.label(muted("E"));
+                    ui.add(egui::DragValue::new(&mut st.to).range(0..=99999).speed(0.2));
+                } else {
+                    (st.from_s, st.to_s) = (0, 0);
+                    ui.label(muted("Episodes"));
+                    ui.add(egui::DragValue::new(&mut st.from).range(0..=99999).speed(0.2));
+                    ui.label(muted("to"));
+                    ui.add(egui::DragValue::new(&mut st.to).range(0..=99999).speed(0.2));
+                }
+                // specials have no place in a range
+                let pair = |f: &ChooseFile| if f.special { None } else { f.number.map(|n| (f.season.unwrap_or(0), n)) };
+                let (a, b) = ((st.from_s, st.from), (st.to_s, st.to));
+                let (lo, hi) = (a.min(b), a.max(b));
+                let range_tip = if multi { "Ticks the episodes from the first season and episode to the second one, and unticks the others." } else { "Ticks the episodes in this range and unticks the others." };
+                if ui.button("Only this range").on_hover_text(range_tip).clicked() {
                     for f in c.files.iter().filter(|f| f.video) {
-                        if in_range(f, st.from.min(st.to), st.from.max(st.to)) {
+                        if pair(f).is_some_and(|p| p >= lo && p <= hi) {
                             st.checked.insert(f.file_id);
                         } else {
                             st.checked.remove(&f.file_id);
                         }
                     }
                 }
-                if ui.button("Start from").on_hover_text("Unticks every episode before this number and ticks the rest.").clicked() {
+                let start_tip = if multi { "Unticks every episode before the first season and episode, and ticks the rest. Specials stay as they are." } else { "Unticks every episode before this number and ticks the rest." };
+                if ui.button("Start from").on_hover_text(start_tip).clicked() {
                     for f in c.files.iter().filter(|f| f.video) {
-                        if in_range(f, st.from, u32::MAX) {
-                            st.checked.insert(f.file_id);
-                        } else if f.number.is_some() {
-                            st.checked.remove(&f.file_id);
+                        match pair(f) {
+                            Some(p) if p >= a => {
+                                st.checked.insert(f.file_id);
+                            }
+                            Some(_) => {
+                                st.checked.remove(&f.file_id);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -1912,7 +2010,46 @@ impl App {
             egui::ScrollArea::vertical().id_salt(("choose_scroll", c.id)).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let shift = ui.input(|i| i.modifiers.shift);
+                // one heading per season (and one for the specials) where the torrent has them
+                let grouped = videos.iter().any(|f| f.season.is_some());
+                let mut headed: Option<Option<u32>> = None;
                 for (i, f) in videos.iter().enumerate() {
+                    let fold_key = f.season.unwrap_or(u32::MAX);
+                    if grouped && headed != Some(f.season) {
+                        headed = Some(f.season);
+                        let group: Vec<usize> = videos.iter().filter(|g| g.season == f.season).map(|g| g.file_id).collect();
+                        let size: u64 = videos.iter().filter(|g| g.season == f.season).map(|g| g.size).sum();
+                        let ticked = group.iter().filter(|id| st.checked.contains(id)).count();
+                        let state = if ticked == group.len() { Some(true) } else if ticked == 0 { Some(false) } else { None };
+                        let title = match f.season {
+                            Some(0) => "Specials".to_string(),
+                            Some(n) => format!("Season {n}"),
+                            None => "Episodes".to_string(),
+                        };
+                        let unit = match (f.season, group.len()) {
+                            (Some(0), 1) => "file",
+                            (Some(0), _) => "files",
+                            (_, 1) => "episode",
+                            _ => "episodes",
+                        };
+                        let label = format!("{title}  \u{00B7}  {} {unit}  \u{00B7}  {}", group.len(), fmt_size(size));
+                        let (tick, fold) = season_row(ui, &label, state, st.folded.contains(&fold_key));
+                        if tick {
+                            for id in group {
+                                if state == Some(true) {
+                                    st.checked.remove(&id);
+                                } else {
+                                    st.checked.insert(id);
+                                }
+                            }
+                        }
+                        if fold && !st.folded.remove(&fold_key) {
+                            st.folded.insert(fold_key);
+                        }
+                    }
+                    if grouped && st.folded.contains(&fold_key) {
+                        continue;
+                    }
                     let on = st.checked.contains(&f.file_id);
                     if choose_row(ui, f, on) {
                         let span = match st.last.filter(|_| shift) {
@@ -2205,7 +2342,7 @@ impl App {
         }
 
         let upcoming = |e: &&EpView| {
-            matches!(e.state, EpState::Ready | EpState::Downloading | EpState::Queued | EpState::Paused)
+            matches!(e.state, EpState::Ready | EpState::Downloading | EpState::Queued | EpState::Waiting | EpState::Paused)
         };
         // keep the current (or next) episode in view when it changes
         let target = v.playing.or_else(|| v.episodes.iter().find(upcoming).map(|e| e.id));
@@ -2459,8 +2596,9 @@ impl App {
             p.text(
                 nc,
                 egui::Align2::CENTER_CENTER,
-                e.number.map(|n| n.to_string()).unwrap_or_else(|| "\u{2022}".into()),
-                FontId::new(12.5, FontFamily::Monospace),
+                types::ep_tag(e.season, e.number).or_else(|| e.number.map(|n| n.to_string())).unwrap_or_else(|| "\u{2022}".into()),
+                // "S2 E1" has to fit where one number stands
+                FontId::new(if e.season.is_some_and(|s| s > 0) { 9.5 } else { 12.5 }, FontFamily::Monospace),
                 if playing { ACCENT } else { TERT },
             );
         }
@@ -2515,6 +2653,7 @@ impl App {
                     EpState::Ready => (fmt_size(e.size), "ready".to_string(), GREEN),
                     EpState::Paused => (part, "paused".to_string(), TERT),
                     EpState::Queued => (fmt_size(e.size), "queued".to_string(), TERT),
+                    EpState::Waiting => (fmt_size(e.size), "waiting for its turn".to_string(), TERT),
                 };
                 let mut line = state;
                 if let Some((_, secs)) = eta.filter(|x| x.0 == id) {
@@ -2612,17 +2751,22 @@ impl App {
                                 }
                                 let stat = if !s.ready {
                                     String::new()
+                                } else if s.waiting {
+                                    "Waiting for its turn".to_string()
                                 } else if s.down_bps > 1.0 {
                                     format!("{:.0}%  {}", s.progress * 100.0, fmt_speed(s.down_bps))
                                 } else {
                                     format!("{:.0}%", s.progress * 100.0)
                                 };
-                                ui.label(RichText::new(stat).small().color(TERT));
+                                let r = ui.label(RichText::new(stat).small().color(TERT));
+                                if s.waiting {
+                                    r.tip("Nothing of this torrent downloads yet. It starts when playback comes within the episodes kept ahead (Options, Downloads). \"Download now\" on an episode, or \"Download everything\", starts it earlier.");
+                                }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let color = if s.error.is_some() {
                                     RED
-                                } else if s.local || s.paused {
+                                } else if s.local || s.paused || s.waiting {
                                     TERT
                                 } else if s.down_bps > 1.0 {
                                     GREEN
@@ -2659,6 +2803,8 @@ impl App {
                     if open {
                     let mut info = if s.local {
                         format!("played from disk and never deleted  \u{00B7}  {} left", s.remaining)
+                    } else if s.waiting {
+                        format!("waiting for its turn  \u{00B7}  {} left", s.remaining)
                     } else if s.ready {
                         format!(
                             "{}{} peers  \u{00B7}  {:.0}%  \u{00B7}  {} left",
@@ -2690,7 +2836,7 @@ impl App {
                     if let Some(err) = &s.error {
                         ui.label(RichText::new(err.as_str()).small().color(RED));
                     }
-                    let hint = "Episode numbers or ranges that are filler, for example 26, 97, 101-106. They are not downloaded and not played.";
+                    let hint = "Episode numbers or ranges that are filler, for example 26, 97, 101-106. They are not downloaded and not played. In a torrent with seasons write S2:5-7, S3:1. A plain number there counts from the first episode of the first season.";
                     let buf = skip_edit.entry(s.id).or_insert_with(|| s.skip.clone());
                     ui.horizontal(|ui| {
                         ui.label(muted("Filler episodes")).tip(hint);
@@ -2745,6 +2891,9 @@ impl App {
                                 ui.label(muted("Fetching the page."));
                             } else if f.ok {
                                 ui.add(egui::Label::new(RichText::new(format!("Filler episodes on that page: {}", f.text)).small().color(TEXT)).wrap());
+                                if !f.note.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(f.note.as_str()).small().color(MUTED)).wrap());
+                                }
                                 if ui.add(primary("Use this list", true)).tip("Puts these numbers in the filler field. They are not downloaded and not played. The field stays editable.").clicked() {
                                     skip_edit.insert(s.id, f.text.clone());
                                     apply = Some((s.id, f.text.clone()));

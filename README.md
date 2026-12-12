@@ -15,6 +15,8 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Add magnet links, `.torrent` files, or local video files and folders. A file chooser lets you tick the episodes you want.
 - Plays an episode while it downloads. Playback starts when enough is buffered, and the header shows an estimate of when it can play without pauses.
 - Downloads the next 4 episodes ahead (adjustable) and nothing more.
+- A torrent behind another one waits for its turn and downloads nothing until playback reaches it, so a torrent larger than the free space can be queued.
+- Season-aware: reads S02E05 and Season folders, labels episodes S2 E1, per-season selection in the Add dialog, specials kept apart, filler as `S2:5-7`.
 - Deletes an episode once you have watched 90 % of it (adjustable, can be turned off). One watched episode is kept for uploading to other peers.
 - Filler episodes: type the numbers to leave out, or fetch the list for a show from a filler list site with one click.
 - Stops downloading when free space drops under a limit (default 5 GB).
