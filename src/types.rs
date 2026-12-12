@@ -282,12 +282,19 @@ pub struct Settings {
     pub volume_max: i32,
     /// Downloads stop while the download drive has less free space than this, in GB (0 = no check).
     pub min_free_gb: f64,
+    /// Torrent files without playable data get the Windows Hidden attribute.
+    pub hide_emptied: bool,
     /// "Next episode" card: seconds before the end at which it appears (0 = never).
     pub next_card_secs: u32,
     /// Picture, sound and subtitle style are remembered per show.
     pub per_show: bool,
     /// Address of the filler list page; %s stands for the show name in lower case with hyphens.
     pub filler_url: String,
+    /// Mini player: size of the window in points, and where it was last.
+    pub mini_size: (f32, f32),
+    pub mini_pos: Option<(f32, f32)>,
+    /// Folder for saved clips (empty = "clips" next to the app).
+    pub clip_dir: String,
     /// Peer connections go out over the adapters ticked in `net_adapters`. Read at start.
     pub multi_net: bool,
     pub net_adapters: Vec<NetChoice>,
@@ -301,7 +308,7 @@ pub struct Settings {
 
 /// Sections that start folded. The second list holds the ones added after version 1.0.
 pub const FOLDED_AT_FIRST: &[&str] =
-    &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents", "Keyboard shortcuts", "Windows", "About", "Networks"];
+    &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents", "Keyboard shortcuts", "Windows", "About", "Networks", "History"];
 const FOLDED_SINCE_1_0: &[&str] = &["Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Torrents"];
 
 impl Settings {
@@ -324,6 +331,67 @@ impl Settings {
 }
 
 pub const FILLER_URL: &str = "https://www.animefillerlist.com/shows/%s";
+
+/// What was watched on one day.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DayStat {
+    /// "2026-12-12"
+    pub date: String,
+    /// Seconds of playback (pauses and waiting for data do not count).
+    pub secs: f64,
+    /// Episodes that reached the watched mark.
+    pub eps: u32,
+}
+
+/// Season number from a file path, read only from "S01E02" or a "Season 2" folder or name part.
+pub fn season_of(path: &str) -> Option<u32> {
+    let lower = path.to_lowercase();
+    let b = lower.as_bytes();
+    let digits = |from: usize| -> (u32, usize) {
+        let mut n = 0u32;
+        let mut i = from;
+        while i < b.len() && b[i].is_ascii_digit() && i - from < 3 {
+            n = n * 10 + (b[i] - b'0') as u32;
+            i += 1;
+        }
+        (n, i - from)
+    };
+    if let Some(at) = lower.find("season") {
+        let mut i = at + 6;
+        while i < b.len() && matches!(b[i], b' ' | b'_' | b'.' | b'-') {
+            i += 1;
+        }
+        let (n, len) = digits(i);
+        if len > 0 {
+            return Some(n);
+        }
+    }
+    for i in 0..b.len() {
+        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        if b[i] == b's' && boundary {
+            let (n, len) = digits(i + 1);
+            if len > 0 && b.get(i + 1 + len) == Some(&b'e') && b.get(i + 2 + len).is_some_and(|c| c.is_ascii_digit()) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Seasons are shown only when every file has one and there are at least two different ones.
+pub fn seasons_clear<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for p in paths {
+        match season_of(p) {
+            Some(n) => {
+                seen.insert(n);
+            }
+            None => return false,
+        }
+    }
+    seen.len() >= 2
+}
 
 /// What the user chose for one network adapter, by its Windows name.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -596,6 +664,10 @@ impl Default for Settings {
             volume_max: 200,
             eq: vec![0; 10],
             min_free_gb: 5.0,
+            hide_emptied: true,
+            mini_size: (480.0, 270.0),
+            mini_pos: None,
+            clip_dir: String::new(),
             multi_net: false,
             net_adapters: Vec::new(),
             next_card_secs: 10,
@@ -662,6 +734,10 @@ pub enum Cmd {
     FillerFetch(usize, String),
     /// Forget the fetched filler list.
     FillerClear,
+    /// Delete the watch history.
+    ClearHistory,
+    /// Sleep timer: "off", "end", "eps 2", "min 30", "extend".
+    Sleep(String),
     /// The current picture, sound and subtitle style becomes the one for all shows.
     ProfileDefault,
     /// Open the screenshots folder in Explorer.
@@ -712,6 +788,11 @@ pub struct View {
     /// Bytes the torrents take on the disk now (holes in files are not counted).
     pub disk_used: u64,
     pub filler: Option<FillerResult>,
+    /// "Sleep timer: pauses in 12:30"; empty when none is set.
+    pub sleep_note: String,
+    pub history: Vec<DayStat>,
+    /// Result of the last clip export: "Clip saved: <path>" or what went wrong.
+    pub clip_note: String,
     pub nets: Vec<NetView>,
     /// The several-networks proxy runs in this session.
     pub net_on: bool,
@@ -799,6 +880,8 @@ pub struct SrcView {
     pub down_bps: f64,
     /// Folder the files are in.
     pub dir: String,
+    /// Mean length in seconds of the episodes whose length is known (0 = none known yet).
+    pub avg_dur: f64,
 }
 
 /// Intro and outro skipping for every episode of one source. Times in seconds.
@@ -920,6 +1003,10 @@ pub const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("Playback", "Shift+PGUP", "Shift+Page Up / Down", "Previous or next chapter"),
     ("Playback", "p", "P", "Add a bookmark at this position"),
     ("Playback", "h", "H", "Bookmarks and chapters"),
+    ("Playback", "Alt+z", "Alt+Z", "Sleep timer"),
+    ("Playback", "Alt+x", "Alt+X", "Sleep timer: add 15 minutes or 1 episode"),
+    ("Playback", "Ctrl+k", "Ctrl+K", "Save the part between the A and B marks as a clip"),
+    ("Window", "Ctrl+m", "Ctrl+M", "Mini player, on or off"),
     ("Playback", "HOME", "Home / End", "Previous or next subtitle line"),
     ("Playback", "[", "[ / ]", "Set start or end of A-B repeat"),
     ("Playback", "\\", "\\", "A-B repeat off"),
@@ -1054,6 +1141,10 @@ pub struct EpView {
     pub state: EpState,
     /// Episode number detected from the file name (what the skip list matches).
     pub number: Option<u32>,
+    /// Season, when the file names of this torrent make the seasons clear.
+    pub season: Option<u32>,
+    /// Length in seconds, known once the episode was opened (0 = not known).
+    pub dur: f64,
     pub name: String,
     pub size: u64,
     /// Bytes on disk.

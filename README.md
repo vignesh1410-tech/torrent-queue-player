@@ -18,6 +18,8 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Deletes an episode once you have watched 90 % of it (adjustable, can be turned off). One watched episode is kept for uploading to other peers.
 - Filler episodes: type the numbers to leave out, or fetch the list for a show from a filler list site with one click.
 - Stops downloading when free space drops under a limit (default 5 GB).
+- Emptied files of watched episodes are hidden in the download folder, so it shows only episodes that hold data.
+- Playlist headings per show with watched count, time left and a progress line.
 - Continues where you left off after a restart.
 - A card with the next episode shows 10 s before the end, with Play now and Cancel.
 - Disk use per torrent and in total.
@@ -39,6 +41,10 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Sound enhancers (loudness normaliser, night mode, voice boost), 10-band equaliser.
 - Keyboard layout follows PotPlayer. The full list is in Options, Keyboard shortcuts.
 - Bookmarks, go to time, A-B repeat, screenshots, copy frame to clipboard.
+- Sleep timer: pause after a number of episodes or minutes. It pauses the video and does nothing else.
+- Mini player (Ctrl+M): a small video-only window above other windows.
+- Clip export (Ctrl+K): saves the part between the A and B marks as an .mkv file.
+- Watch history: play time and finished episodes per day.
 
 The app never shuts down the computer or puts it to sleep.
 

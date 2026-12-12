@@ -1,6 +1,15 @@
 Torrent Queue Player - changes
 ==============================
 
+1.6.0 (2026-12-12)
+
+- Download folder: files without playable data get the Windows Hidden attribute, so Explorer lists only episodes with data. This covers watched episodes after their data is deleted and placeholders of episodes that are not downloading yet. Emptied files stay as hidden placeholders because neighbouring episodes share small parts with them. Switch: Options, Downloads, "Hide emptied files" (on at first). Off shows all files again.
+- Playlist: a heading per torrent with the number of watched episodes, the time left and a progress line. Seasons get their own heading when every file name carries a season (S01E02 or a "Season 2" folder) and there are at least 2 seasons. A click on a heading folds its episodes. Time left uses the lengths of the episodes that were opened before.
+- Sleep timer (Alt+Z, or Options, Watching): after this episode, after 2 or 3 episodes, or in 15 to 90 minutes. By time, the video pauses. By episodes, the next one does not start. Alt+X adds 15 minutes or 1 episode. The app stays open and the PC stays on.
+- History (Options, History): play time and finished episodes per day, with a bar per day. Clear history deletes it after a second click.
+- Mini player (Ctrl+M): a small window with only the video, above other windows. Ctrl+M again brings the window back as it was. Size and place of the mini player are remembered.
+- Clip export (Ctrl+K): saves the part between the A mark ([) and the B mark (]) as an .mkv file in the clips folder. The clip is encoded again as H.264 with AAC sound and the subtitles that show.
+
 1.5.0 (2026-12-12)
 
 - Buffering: an episode that is still downloading starts once enough video is buffered. The amount follows the download speed: 2 s when the download is well ahead, up to 20 s when it is slower than playback. The header shows an estimate of when it can play without pauses. When playback has to wait for data, a note on the video says why.

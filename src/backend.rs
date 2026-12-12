@@ -65,6 +65,15 @@ fn is_rtx(key: &str) -> bool {
     key == "rtx" || Stack::from_key(key).is_some_and(|s| s.upscale == "rtx")
 }
 
+/// Sleep timer: what ends playback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SleepMode {
+    /// Playback pauses at this time.
+    Until(Instant),
+    /// Nothing starts after this many more episodes have ended.
+    Episodes(u32),
+}
+
 pub struct Backend {
     pub view: Arc<Mutex<View>>,
     pub settings: Settings,
@@ -99,6 +108,8 @@ enum Msg {
     Preset(String),
     /// mpv logged that the driver refused RTX Video.
     VsrFail(String),
+    /// A clip was saved (or not): text for the note on the video.
+    Clip(String),
     Filler(FillerResult),
 }
 
@@ -120,6 +131,10 @@ struct Saved {
     recent: Vec<(String, String)>,
     /// Bookmarks per episode (key), seconds from the start.
     bookmarks: HashMap<String, Vec<f64>>,
+    /// Watch history, one entry per day, oldest first.
+    history: Vec<DayStat>,
+    /// Length of each episode that was opened, in seconds (by key).
+    durations: HashMap<String, f64>,
     /// Bytes moved per network adapter on `net_day` (several networks).
     net_day: String,
     net_used: HashMap<String, u64>,
@@ -305,6 +320,20 @@ struct Core {
     stop_chain: bool,
     /// Downloads are stopped by the free-space limit.
     guard: bool,
+    sleep: Option<SleepMode>,
+    sleep_warned: bool,
+    history: Vec<DayStat>,
+    hist_at: Instant,
+    durations: HashMap<String, f64>,
+    /// A and B marks of mpv's A-B repeat, in seconds.
+    ab: (Option<f64>, Option<f64>),
+    /// File path or stream address of what plays (for clip export).
+    play_src: String,
+    /// Audio and subtitle track that play now (mpv ids).
+    cur_tracks: (Option<i64>, Option<i64>),
+    clip_note: String,
+    /// Counts ticks between two passes over the Hidden attribute; 0 = pass now.
+    hide_wait: u32,
     net: Option<net::Proxy>,
     net_list: Vec<net::Adapter>,
     net_counters: HashMap<String, Arc<net::Counters>>,
@@ -582,6 +611,21 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
     remote(&["bookmark-add"]);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     case!("bookmark: stored in state.json", state()["bookmarks"].as_object().is_some_and(|m| m.values().any(|l| l.as_array().is_some_and(|l| !l.is_empty()))));
+    remote(&["sleep", "min", "30"]);
+    case!("sleep timer: set to 30 minutes", until(&view, 4, |v| v.sleep_note.starts_with("Sleep timer: pauses in 29:")).await);
+    remote(&["sleep", "extend"]);
+    case!("sleep timer: 15 minutes added", until(&view, 4, |v| v.sleep_note.starts_with("Sleep timer: pauses in 44:")).await);
+    remote(&["sleep", "off"]);
+    case!("sleep timer: off", until(&view, 4, |v| v.sleep_note.is_empty()).await);
+    remote(&["save-clip", "2", "6"]);
+    let saved = until(&view, 40, |v| v.clip_note.starts_with("Clip saved: ")).await;
+    let clip = PathBuf::from(snap().clip_note.trim_start_matches("Clip saved: "));
+    case!("clip: a file of 4 s is written", saved && std::fs::metadata(&clip).is_ok_and(|m| m.len() > 1000));
+    if saved {
+        let _ = std::fs::remove_file(&clip);
+    }
+    // the cases above took time: go back so that the file does not end during the next ones
+    cmd(Cmd::Seek(8.0));
     remote(&["preset", "fsr"]);
     case!("preset from the menu: FSR is set", until(&view, 5, |v| v.applied_shader == "fsr" && v.settings.shader == "fsr").await);
     remote(&["preset", "detail"]);
@@ -686,6 +730,28 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         cmd(Cmd::Settings(c));
         cmd(Cmd::Stop);
         let _ = until(&view, 8, |v| v.playing.is_none()).await;
+        // hidden attribute on emptied files
+        let emptied = |v: &View| v.episodes.iter().find(|e| e.id.0 == sid && e.state == EpState::Watched && is_hidden(Path::new(&e.path))).map(|e| (e.id, PathBuf::from(&e.path)));
+        case!("hide emptied files: a watched file is hidden", until(&view, 12, |v| emptied(v).is_some()).await);
+        let local_shown = |v: &View| v.episodes.iter().filter(|e| e.local).all(|e| !is_hidden(Path::new(&e.path)));
+        case!("hide emptied files: files opened from disk are not touched", local_shown(&snap()));
+        let mut h = snap().settings;
+        h.hide_emptied = false;
+        cmd(Cmd::Settings(h.clone()));
+        case!("hide emptied files off: every file shows again", until(&view, 12, |v| v.episodes.iter().filter(|e| e.id.0 == sid).all(|e| !is_hidden(Path::new(&e.path)))).await);
+        h.hide_emptied = true;
+        cmd(Cmd::Settings(h));
+        let again = until(&view, 12, |v| emptied(v).is_some()).await;
+        if let Some((id, path)) = emptied(&snap()) {
+            // unwatched, the file shows once it is in the download window; Download now puts it there
+            cmd(Cmd::Unwatch(id));
+            cmd(Cmd::Bulk(BulkOp::DownloadNow, vec![id]));
+            case!("hide emptied files: Unwatch with Download now shows the file again", again && until(&view, 15, |_| !is_hidden(&path)).await);
+            cmd(Cmd::Bulk(BulkOp::Skip, vec![id]));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } else {
+            case!("hide emptied files: Unwatch with Download now shows the file again", false);
+        }
         cmd(Cmd::RemoveSource(sid));
         case!("remove torrent: it leaves the list", until(&view, 15, |v| src(v).is_none()).await);
         cmd(Cmd::ReopenLast);
@@ -698,6 +764,7 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
     }
     cmd(Cmd::Settings(before));
     tokio::time::sleep(Duration::from_secs(2)).await;
+    case!("history: today has play time and finished episodes", state()["history"].as_array().and_then(|h| h.last()).is_some_and(|d| d["secs"].as_f64().unwrap_or(0.0) > 5.0 && d["eps"].as_u64().unwrap_or(0) >= 2));
     lines.push(format!("DONE {} cases, {} failed", lines.len(), failed));
     let _ = std::fs::write(&out, lines.join("\n") + "\n");
 }
@@ -843,6 +910,16 @@ impl Core {
             pb: Playback::default(),
             stop_chain: false,
             guard: false,
+            sleep: None,
+            sleep_warned: false,
+            history: saved.history.clone(),
+            hist_at: Instant::now(),
+            durations: saved.durations.clone(),
+            ab: (None, None),
+            play_src: String::new(),
+            cur_tracks: (None, None),
+            clip_note: String::new(),
+            hide_wait: 0,
             net: proxy,
             net_list: Vec::new(),
             net_counters: HashMap::new(),
@@ -962,6 +1039,8 @@ impl Core {
             profile_default: self.profile_default.clone(),
             net_day: self.net_day.clone(),
             net_used: self.net_used.clone(),
+            history: self.history.clone(),
+            durations: self.durations.clone(),
             local_skips: self.sources.iter().find(|s| s.local).map(|s| s.skips.clone()).unwrap_or_else(|| self.local_skips.clone()),
             local: self
                 .sources
@@ -1412,7 +1491,7 @@ impl Core {
     /// "Next: ..." on the video shortly before the episode ends, with Play now and Cancel.
     fn next_card_check(&mut self) {
         let n = self.settings.next_card_secs as f64;
-        if self.next_card != 0 || n <= 0.0 || !self.settings.autoplay || self.stop_chain || self.pb.dur <= n * 2.0 {
+        if self.next_card != 0 || n <= 0.0 || !self.settings.autoplay || self.stop_chain || self.pb.dur <= n * 2.0 || self.sleep == Some(SleepMode::Episodes(1)) {
             return;
         }
         let Some(was) = self.playing else { return };
@@ -1999,6 +2078,36 @@ impl Core {
         }
     }
 
+    /// Sets or clears the Windows Hidden attribute on the files of each torrent, so that the
+    /// download folder lists only files with playable data. Files opened from disk are never touched.
+    fn hide_pass(&mut self) {
+        let wait = self.hide_wait;
+        self.hide_wait = (wait + 1) % 5;
+        if wait != 0 {
+            return;
+        }
+        let on = self.settings.hide_emptied;
+        for s in self.sources.iter().filter(|s| !s.local && !s.fresh && s.handle.is_some()) {
+            // the download selection is not known yet: nothing is hidden on a guess
+            if on && (s.applied.is_none() || s.piece_len == 0) {
+                continue;
+            }
+            for f in &s.all {
+                if f.rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                    continue;
+                }
+                let path = Path::new(&s.dir).join(&f.rel);
+                let on_disk = allocated(&path);
+                if on_disk == u64::MAX {
+                    continue;
+                }
+                let wanted = self.playing == Some((s.id, f.file_id)) || s.applied.as_ref().is_some_and(|w| w.contains(&f.file_id));
+                let done = !s.is_included(f) || s.skipped(f) || self.watched.contains(&s.key(f));
+                set_hidden(&path, hide_file(on, wanted, done, on_disk, f.len, s.piece_len));
+            }
+        }
+    }
+
     async fn tick(&mut self) {
         if self.test_bg {
             self.test_commands();
@@ -2039,6 +2148,8 @@ impl Core {
             self.fps_overlay(true);
         }
         self.remember_profile();
+        self.history_tick();
+        self.sleep_tick();
         self.drop_check();
         self.buffer_plan();
         self.storage_guard().await;
@@ -2096,6 +2207,7 @@ impl Core {
         }
 
         self.sweep();
+        self.hide_pass();
 
         // torrents with nothing left to watch: drop them and all their data
         if self.settings.autodelete {
@@ -2139,6 +2251,9 @@ impl Core {
             guard: self.guard_text(),
             disk_used: self.disk.values().sum(),
             filler: self.filler.clone(),
+            sleep_note: self.sleep_note(),
+            clip_note: self.clip_note.clone(),
+            history: self.history.clone(),
             nets: self.net_view(),
             net_on: self.net.is_some(),
             next_title: if self.next_card == 1 { self.next_title.clone() } else { String::new() },
@@ -2193,6 +2308,8 @@ impl Core {
             let uploaded = stats.as_ref().map(|st| st.uploaded_bytes).unwrap_or(0);
             let up_bps = stats.as_ref().and_then(|st| st.live.as_ref()).map(|l| l.upload_speed.mbps * 1024.0 * 1024.0).unwrap_or(0.0);
             v.uploaded += uploaded;
+            let rels: Vec<String> = s.files.iter().map(|f| f.rel.to_string_lossy().into_owned()).collect();
+            let seasons = !s.local && seasons_clear(rels.iter().map(String::as_str));
             for f in &s.files {
                 let key = s.key(f);
                 let id = (s.id, f.file_id);
@@ -2241,6 +2358,8 @@ impl Core {
                     path: Path::new(&s.dir).join(&f.rel).to_string_lossy().into_owned(),
                     progress,
                     resume: self.resume.get(&key).copied().unwrap_or(0.0),
+                    season: if seasons { season_of(&f.rel.to_string_lossy()) } else { None },
+                    dur: self.durations.get(&key).copied().unwrap_or(0.0),
                     local: s.local,
                 });
             }
@@ -2261,6 +2380,10 @@ impl Core {
                 disk: self.disk.get(&s.id).copied().unwrap_or(0),
                 down_bps: stats.as_ref().and_then(|st| st.live.as_ref()).map(|l| l.download_speed.mbps * 1024.0 * 1024.0).unwrap_or(0.0),
                 dir: s.dir.clone(),
+                avg_dur: {
+                    let known: Vec<f64> = s.files.iter().filter_map(|f| self.durations.get(&s.key(f)).copied()).collect();
+                    if known.is_empty() { 0.0 } else { known.iter().sum::<f64>() / known.len() as f64 }
+                },
                 remaining,
                 skip: s.skip.clone(),
                 skips: s.skips.clone(),
@@ -2327,6 +2450,137 @@ impl Core {
             std::fs::write(&out, src.replace(LINE, &format!("#define curve_height    {strength:.2}"))).ok()?;
         }
         Some(out)
+    }
+
+    fn today(&mut self) -> &mut DayStat {
+        let date = local_date();
+        if self.history.last().is_none_or(|d| d.date != date) {
+            self.history.push(DayStat { date, ..Default::default() });
+            if self.history.len() > 400 {
+                self.history.remove(0);
+            }
+        }
+        self.history.last_mut().unwrap()
+    }
+
+    /// Watch history: time counts while the picture moves.
+    fn history_tick(&mut self) {
+        let dt = self.hist_at.elapsed().as_secs_f64().min(2.0);
+        self.hist_at = Instant::now();
+        if self.playing.is_some() && self.pb.pos > 0.0 && !self.pb.paused && !self.pb.buffering {
+            self.today().secs += dt;
+        }
+    }
+
+    /// "off", "end", "eps N", "min N", "extend".
+    fn sleep_cmd(&mut self, arg: &str) {
+        let n: u32 = arg.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(1).clamp(1, 600);
+        self.sleep = match (arg.split_whitespace().next().unwrap_or(""), self.sleep) {
+            ("off", _) => None,
+            ("end", _) => Some(SleepMode::Episodes(1)),
+            ("eps", _) => Some(SleepMode::Episodes(n)),
+            ("min", _) => Some(SleepMode::Until(Instant::now() + Duration::from_secs(n as u64 * 60))),
+            ("extend", Some(SleepMode::Until(t))) => Some(SleepMode::Until(t.max(Instant::now()) + Duration::from_secs(15 * 60))),
+            ("extend", Some(SleepMode::Episodes(k))) => Some(SleepMode::Episodes(k + 1)),
+            (_, now) => now,
+        };
+        self.sleep_warned = false;
+        let note = self.sleep_note();
+        self.mpv_send(json!(["show-text", if note.is_empty() { "Sleep timer: off".to_string() } else { note }, 3000]));
+    }
+
+    fn sleep_note(&self) -> String {
+        match self.sleep {
+            None => String::new(),
+            Some(SleepMode::Episodes(1)) => "Sleep timer: stops after this episode".to_string(), // the UI cuts the prefix
+            Some(SleepMode::Episodes(n)) => format!("Sleep timer: stops after {n} episodes"),
+            Some(SleepMode::Until(t)) => format!("Sleep timer: pauses in {}", fmt_clock(t.saturating_duration_since(Instant::now()).as_secs_f64())),
+        }
+    }
+
+    /// Timer by minutes: pauses playback when the time is up. It never closes the app.
+    fn sleep_tick(&mut self) {
+        let Some(SleepMode::Until(t)) = self.sleep else { return };
+        let left = t.saturating_duration_since(Instant::now()).as_secs_f64();
+        if left <= 0.0 {
+            self.sleep = None;
+            if self.playing.is_some() && !self.pb.paused {
+                self.mpv_send(json!(["set_property", "pause", true]));
+                self.mpv_send(json!(["show-text", "Sleep timer: playback is paused. Space plays on.", 6000]));
+            }
+        } else if left <= 60.0 && !self.sleep_warned {
+            self.sleep_warned = true;
+            self.mpv_send(json!(["show-text", "Sleep timer: 1 minute left. Alt+X adds 15 minutes.", 5000]));
+        }
+    }
+
+    fn sleep_menu(&self) {
+        let item = |title: &str, arg: &str| json!({ "title": title, "value": format!("script-message tqp sleep {arg}") });
+        let mut items = vec![item("Off", "off"), item("After this episode", "end"), item("After 2 episodes", "eps 2"), item("After 3 episodes", "eps 3")];
+        for m in [15, 30, 45, 60, 90] {
+            items.push(item(&format!("In {m} minutes"), &format!("min {m}")));
+        }
+        items.push(json!({ "title": "Add 15 minutes or 1 episode", "hint": "Alt+X", "value": "script-message tqp sleep extend" }));
+        let note = self.sleep_note();
+        let title = if note.is_empty() { "Sleep timer".to_string() } else { note };
+        self.mpv_send(json!(["script-message-to", "uosc", "open-menu", json!({ "type": "tqp-sleep", "title": title, "items": items }).to_string()]));
+    }
+
+    fn clip_dir(&self) -> PathBuf {
+        if self.settings.clip_dir.trim().is_empty() {
+            self.paths.resource_dir.join("clips")
+        } else {
+            PathBuf::from(from_portable(&self.paths.resource_dir, self.settings.clip_dir.trim()))
+        }
+    }
+
+    /// Saves the part between the A and B marks (or the given times) as a new file. A second mpv
+    /// without a window encodes it (H.264 video, AAC audio), so the clip starts exactly at A.
+    fn save_clip(&mut self, given: Option<(f64, f64)>) {
+        let marks = match (given, self.ab) {
+            (Some((a, b)), _) => (Some(a), Some(b)),
+            (None, ab) => ab,
+        };
+        let (Some(a), Some(b)) = marks else {
+            self.mpv_send(json!(["show-text", "Set the start with [ and the end with ] first. Then press Ctrl+K.", 5000]));
+            return;
+        };
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        let (Some(mpv), true) = (self.mpv_path.clone(), self.playing.is_some() && b - a >= 0.5) else {
+            self.mpv_send(json!(["show-text", "The A and B marks are less than 0.5 s apart. Nothing was saved.", 5000]));
+            return;
+        };
+        let dir = self.clip_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let title = self.playing_key.rsplit(['|', '/', '\\']).next().unwrap_or("clip");
+        let out = dir.join(clip_name(title, a, b));
+        let src = self.play_src.clone();
+        let tx = self.tx.clone();
+        self.mpv_send(json!(["show-text", format!("Saving a clip of {}", fmt_clock(b - a)), 3000]));
+        let aid = self.cur_tracks.0.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
+        let sid = self.cur_tracks.1.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
+        tokio::task::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new(&mpv)
+                .args(["--no-config", "--no-terminal", "--ovc=libx264", "--ovcopts=crf=18,preset=veryfast", "--oac=aac"])
+                .args([format!("--aid={aid}"), format!("--sid={sid}"), format!("--start={a:.3}"), format!("--end={b:.3}")])
+                .arg(format!("--o={}", out.to_string_lossy()))
+                .arg("--")
+                .arg(&src)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000) // no console window
+                .status();
+            let ok = status.is_ok_and(|s| s.success()) && std::fs::metadata(&out).is_ok_and(|m| m.len() > 0);
+            let text = if ok {
+                format!("Clip saved: {}", out.to_string_lossy())
+            } else {
+                let _ = std::fs::remove_file(&out);
+                "The clip could not be saved. Check that the part is downloaded and that the clips folder can be written.".to_string()
+            };
+            let _ = tx.send(Msg::Clip(text));
+        });
     }
 
     /// While the episode that plays is still downloading: how much buffered video mpv waits for
@@ -2558,6 +2812,8 @@ impl Core {
             None => args.push(format!("http://127.0.0.1:{}/s/{}/{}", self.port, ep.0, ep.1)),
         }
 
+        self.play_src = args.last().cloned().unwrap_or_default();
+        self.ab = (None, None);
         let mut child = match std::process::Command::new(&mpv)
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -2809,6 +3065,12 @@ impl Core {
             "open-screenshots" => self.open_screenshots(),
             "reopen-last" => self.reopen_last(),
             "bookmarks" => self.bookmark_menu(),
+            "sleep-menu" => self.sleep_menu(),
+            "sleep" => self.sleep_cmd(&args[1..].join(" ")),
+            "save-clip" => {
+                let at = |i: usize| args.get(i).and_then(|x| x.parse::<f64>().ok());
+                self.save_clip(at(1).zip(at(2)));
+            }
             "bookmark-add" if self.playing.is_some() => {
                 let pos = self.pb.pos;
                 let list = self.bookmarks.entry(self.playing_key.clone()).or_default();
@@ -2872,7 +3134,7 @@ impl Core {
             }
             // these need the window: it picks them up on its next frame
             name @ ("open-file" | "open-folder" | "paste-open" | "toggle-playlist" | "toggle-options" | "jump-to-time"
-            | "shortcuts" | "skip-setup" | "on-top") => {
+            | "shortcuts" | "skip-setup" | "on-top" | "mini") => {
                 self.requests.lock().unwrap().push(name.to_string());
                 self.ctx.request_repaint();
             }
@@ -3163,7 +3425,14 @@ impl Core {
                     });
                     self.chapters = Some(list.unwrap_or_default());
                 },
-                "duration" => if let Some(x) = v.as_f64() { self.pb.dur = x },
+                "duration" => if let Some(x) = v.as_f64() {
+                    self.pb.dur = x;
+                    if x > 0.0 && !self.playing_key.is_empty() {
+                        self.durations.insert(self.playing_key.clone(), x);
+                    }
+                },
+                "ab-loop-a" => self.ab.0 = v.as_f64(),
+                "ab-loop-b" => self.ab.1 = v.as_f64(),
                 "percent-pos" => if let Some(x) = v.as_f64() { self.pb.percent = x },
                 "pause" => {
                     self.pb.paused = v.as_bool().unwrap_or(false);
@@ -3255,8 +3524,14 @@ impl Core {
                         self.choose_track(false, false);
                     }
                 }
-                "aid" => self.track_changed(true, &v),
-                "sid" => self.track_changed(false, &v),
+                "aid" => {
+                    self.cur_tracks.0 = v.as_i64();
+                    self.track_changed(true, &v);
+                }
+                "sid" => {
+                    self.cur_tracks.1 = v.as_i64();
+                    self.track_changed(false, &v);
+                }
                 "estimated-vf-fps" => if let Some(x) = v.as_f64() { self.pb.fps = x },
                 "frame-drop-count" => if let Some(x) = v.as_i64() { self.pb.drops = x },
                 "decoder-frame-drop-count" => if let Some(x) = v.as_i64() { self.pb.decoder_drops = x },
@@ -3265,6 +3540,10 @@ impl Core {
             },
             Msg::Eof => self.pb.eof = true,
             Msg::Note(text) => self.mpv_send(json!(["show-text", text, 3000])),
+            Msg::Clip(text) => {
+                self.mpv_send(json!(["show-text", text.clone(), 6000]));
+                self.clip_note = text;
+            }
             Msg::Filler(res) => {
                 if self.test_bg {
                     let _ = std::fs::write(self.paths.data_dir.join("filler-test.txt"), format!("{} {} {}", res.ok, res.url, res.text));
@@ -3308,6 +3587,17 @@ impl Core {
                 // position (or an explicit Next) decides whether it was watched.
                 let finished = self.force_finish || self.pb.percent >= self.settings.watched_percent;
                 if finished {
+                    self.today().eps += 1;
+                    // sleep timer by episodes: nothing starts after the last one
+                    if let Some(SleepMode::Episodes(n)) = self.sleep {
+                        if n <= 1 {
+                            self.sleep = None;
+                            self.stop_chain = true;
+                            self.message = "Sleep timer: playback stopped after the episode.".into();
+                        } else {
+                            self.sleep = Some(SleepMode::Episodes(n - 1));
+                        }
+                    }
                     self.last = None;
                     self.mark_watched(&key);
                 } else {
@@ -3380,6 +3670,11 @@ impl Core {
                 Cmd::ReopenLast => self.reopen_last(),
                 Cmd::FillerFetch(src, show) => self.filler_fetch(src, show),
                 Cmd::FillerClear => self.filler = None,
+                Cmd::ClearHistory => {
+                    self.history.clear();
+                    self.persist();
+                }
+                Cmd::Sleep(arg) => self.sleep_cmd(&arg),
                 Cmd::ProfileDefault => {
                     self.profile_default = Some(Profile::of(&self.settings));
                     self.profiles.clear();
@@ -3572,7 +3867,7 @@ async fn ipc_task(pipe: String, tx: UnboundedSender<Msg>, mut rx: UnboundedRecei
     }
     let Some(client) = client else { return };
     let (r, mut w) = tokio::io::split(client);
-    for (i, p) in ["time-pos", "duration", "percent-pos", "pause", "paused-for-cache", "cache-buffering-state", "demuxer-cache-time", "estimated-vf-fps", "frame-drop-count", "decoder-frame-drop-count", "mistimed-frame-count", "container-fps", "display-fps", "hwdec-current", "video-params", "volume", "mute", "track-list", "aid", "sid", "chapter-list"].iter().enumerate() {
+    for (i, p) in ["time-pos", "duration", "percent-pos", "pause", "paused-for-cache", "cache-buffering-state", "demuxer-cache-time", "estimated-vf-fps", "frame-drop-count", "decoder-frame-drop-count", "mistimed-frame-count", "container-fps", "display-fps", "hwdec-current", "video-params", "volume", "mute", "track-list", "aid", "sid", "chapter-list", "ab-loop-a", "ab-loop-b"].iter().enumerate() {
         let line = json!({ "command": ["observe_property", i + 1, p] }).to_string() + "\n";
         if w.write_all(line.as_bytes()).await.is_err() {
             return;
@@ -3620,6 +3915,11 @@ async fn ipc_task(pipe: String, tx: UnboundedSender<Msg>, mut rx: UnboundedRecei
 /// The episode to play after `was`: the first waiting one later in the list. None when nothing
 /// follows (the list does not wrap around). With no `was`, the first waiting one.
 /// Today's date on this computer's clock, as "2026-12-12".
+/// Today's date on this PC, "2026-12-12".
+pub fn today() -> String {
+    local_date()
+}
+
 fn local_date() -> String {
     // SAFETY: GetLocalTime only fills the structure it is given.
     let t = unsafe {
@@ -3628,6 +3928,17 @@ fn local_date() -> String {
         t
     };
     format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// "Show - 01.mkv", 83.2, 105 -> "Show - 01 0.01.23-0.01.45.mkv" (no characters Windows refuses).
+fn clip_name(title: &str, a: f64, b: f64) -> String {
+    let stem = title.rsplit_once('.').map(|x| x.0).unwrap_or(title);
+    let stem: String = stem.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).take(80).collect();
+    let t = |s: f64| {
+        let s = s.max(0.0) as u64;
+        format!("{}.{:02}.{:02}", s / 3600, s / 60 % 60, s % 60)
+    };
+    format!("{} {}-{}.mkv", stem.trim(), t(a), t(b))
 }
 
 /// Seconds of buffered video that mpv waits for before it starts or plays on after it ran dry:
@@ -3684,6 +3995,53 @@ fn edges(offset: u64, len: u64, piece: u64) -> (u64, u64) {
 }
 
 /// Bytes the file really takes on disk (sparse holes not counted).
+/// Whether a torrent file gets the Hidden attribute: it is not being downloaded and holds no
+/// playable data. `done` = watched, filler or not chosen. A file that is done is hidden once it
+/// takes less than its length on disk. One that waits for its turn is hidden while it holds no
+/// more than the parts it shares with its neighbours (2 pieces).
+fn hide_file(on: bool, wanted: bool, done: bool, on_disk: u64, len: u64, piece: u64) -> bool {
+    if !on || wanted || len == 0 {
+        false
+    } else if done {
+        on_disk < len
+    } else {
+        on_disk <= 2 * piece && on_disk < len
+    }
+}
+
+const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
+
+fn attributes(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: the name is a NUL-terminated UTF-16 string that lives through the call.
+    let a = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    (a != u32::MAX).then_some(a)
+}
+
+pub fn is_hidden(path: &Path) -> bool {
+    attributes(path).is_some_and(|a| a & FILE_ATTRIBUTE_HIDDEN != 0)
+}
+
+/// Changes only the Hidden bit, and only when it differs.
+fn set_hidden(path: &Path, hide: bool) {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
+    }
+    let Some(now) = attributes(path) else { return };
+    if (now & FILE_ATTRIBUTE_HIDDEN != 0) == hide {
+        return;
+    }
+    let new = if hide { now | FILE_ATTRIBUTE_HIDDEN } else { now & !FILE_ATTRIBUTE_HIDDEN };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: as above.
+    unsafe { SetFileAttributesW(wide.as_ptr(), new) };
+}
+
 fn allocated(path: &Path) -> u64 {
     use std::os::windows::ffi::OsStrExt;
     unsafe extern "system" {
@@ -4247,6 +4605,40 @@ mod tests {
         assert_eq!(smooth_wait(len, 0, dur, 0.0, 0.0), None);
         assert_eq!((cache_wait(200_000.0, 100_000.0), cache_wait(100_000.0, 100_000.0), cache_wait(60_000.0, 100_000.0), cache_wait(0.0, 100_000.0)), (2.0, 5.0, 10.0, 20.0));
         assert_eq!(cache_wait(5.0, 0.0), 3.0);
+    }
+
+    #[test]
+    fn seasons_and_clip_names() {
+        assert_eq!(season_of("Show/Season 2/Show - 05.mkv"), Some(2));
+        assert_eq!(season_of("Show.S01E02.1080p.mkv"), Some(1));
+        assert_eq!(season_of("show s03e10.mkv"), Some(3));
+        assert_eq!(season_of("Naruto - 012 - Battle on the Bridge.mkv"), None);
+        assert_eq!(season_of("Samurai Seven - 05.mkv"), None);
+        assert!(seasons_clear(["A S01E01.mkv", "A S02E01.mkv"].into_iter()));
+        assert!(!seasons_clear(["A S01E01.mkv", "A S01E02.mkv"].into_iter())); // one season: one list
+        assert!(!seasons_clear(["A S01E01.mkv", "Extras/interview.mkv"].into_iter())); // not every file: one list
+        assert_eq!(clip_name("Show - 01.mkv", 83.2, 105.0), "Show - 01 0.01.23-0.01.45.mkv");
+        assert_eq!(clip_name("a:b?.mkv", 0.0, 3700.0), "a_b_ 0.00.00-1.01.40.mkv");
+    }
+
+    #[test]
+    fn hidden_files_rule() {
+        let (len, piece) = (100_000_000u64, 1_048_576u64);
+        // watched and emptied: hidden; watched and still whole (kept for upload): shown
+        assert!(hide_file(true, false, true, 2_000_000, len, piece));
+        assert!(!hide_file(true, false, true, len, len, piece));
+        // waits for its turn: hidden with nothing or only the shared edges, shown with real data
+        assert!(hide_file(true, false, false, 0, len, piece));
+        assert!(hide_file(true, false, false, 2 * piece, len, piece));
+        assert!(!hide_file(true, false, false, 30_000_000, len, piece));
+        // being downloaded or played: always shown
+        assert!(!hide_file(true, true, false, 0, len, piece));
+        assert!(!hide_file(true, true, true, 0, len, piece));
+        // setting off: nothing is hidden
+        assert!(!hide_file(false, false, true, 0, len, piece));
+        // a file smaller than two pieces that is complete stays shown
+        assert!(!hide_file(true, false, false, 500_000, 500_000, piece));
+        assert!(!hide_file(true, false, false, 0, 0, piece));
     }
 
     #[test]

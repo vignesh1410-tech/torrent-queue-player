@@ -5,7 +5,7 @@ mod net;
 mod stream;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke, TextStyle, vec2};
-use types::{BulkOp, ChooseFile, ChooseView, Cmd, EpId, EpState, EpView, Paths, Settings, View};
+use types::{BulkOp, ChooseFile, ChooseView, Cmd, DayStat, EpId, EpState, EpView, Paths, Settings, View};
 
 const APP_NAME: &str = "Torrent Queue Player";
 const ROW_H: f32 = 56.0;
@@ -196,6 +196,9 @@ fn main() -> eframe::Result {
                 countdown: None,
                 countdown_idle: false,
                 on_top: false,
+                mini: None,
+                folded_shows: HashSet::new(),
+                confirm_history: false,
                 video_area: egui::Vec2::ZERO,
                 jump: None,
                 fullscreen: false,
@@ -314,8 +317,151 @@ fn apply_theme(ctx: &egui::Context) {
     });
 }
 
+/// What the window was like before the mini player.
+struct Mini {
+    size: Option<egui::Vec2>,
+    pos: Option<egui::Pos2>,
+    maximized: bool,
+    on_top: bool,
+}
+
+/// One row of the playlist.
+#[derive(Clone, Copy)]
+enum Row {
+    /// Heading of a list: (source id).
+    Show(usize),
+    Season(usize, u32),
+    /// Index into the episodes.
+    Ep(usize),
+}
+
+/// Fold key of a whole list.
+const WHOLE: u32 = u32::MAX;
+
+/// The playlist as rows. A heading per list when it adds something: more than one list, a torrent
+/// (progress and time left), or seasons that the file names make clear.
+fn series_rows(v: &View, folded: &HashSet<(usize, u32)>) -> Vec<Row> {
+    let mut lists: Vec<usize> = v.episodes.iter().map(|e| e.id.0).collect();
+    lists.dedup();
+    let grouped = lists.len() > 1 || v.episodes.iter().any(|e| !e.local);
+    let mut rows = Vec::with_capacity(v.episodes.len() + 8);
+    let mut last: Option<(usize, Option<u32>)> = None;
+    for (i, e) in v.episodes.iter().enumerate() {
+        let hidden = folded.contains(&(e.id.0, WHOLE));
+        if grouped {
+            if last.map(|l| l.0) != Some(e.id.0) {
+                rows.push(Row::Show(e.id.0));
+            }
+            if let Some(n) = e.season {
+                if last != Some((e.id.0, e.season)) && !hidden {
+                    rows.push(Row::Season(e.id.0, n));
+                }
+            }
+        }
+        last = Some((e.id.0, e.season));
+        if grouped && (hidden || e.season.is_some_and(|n| folded.contains(&(e.id.0, n)))) {
+            continue;
+        }
+        rows.push(Row::Ep(i));
+    }
+    rows
+}
+
+/// Day number of "2026-12-12" (days since 1970-01-01), to tell how many days lie between two dates.
+fn day_no(date: &str) -> Option<i64> {
+    let mut it = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, d) = (it.next()??, it.next()??, it.next()??);
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
+}
+
+fn day_sum<'a>(days: impl Iterator<Item = &'a DayStat>) -> (f64, u32) {
+    days.fold((0.0, 0), |a, d| (a.0 + d.secs, a.1 + d.eps))
+}
+
+/// "3 h 20 min", "45 min".
+fn fmt_dur(secs: f64) -> String {
+    if secs > 0.0 && secs < 60.0 {
+        return "less than 1 min".to_string();
+    }
+    let m = (secs.max(0.0) / 60.0).round() as u64;
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) if h < 10 => format!("{h} h {m} min"),
+        (h, _) => format!("{h} h"),
+    }
+}
+
+/// Heading row of a list or a season: name, watched count, time left, progress line. True on a click.
+fn group_row(ui: &mut egui::Ui, v: &View, src: usize, season: Option<u32>, folded: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let source = v.sources.iter().find(|s| s.id == src);
+    let avg = source.map(|s| s.avg_dur).unwrap_or(0.0);
+    let (mut total, mut watched, mut left, mut known) = (0usize, 0usize, 0.0f64, true);
+    for e in v.episodes.iter().filter(|e| e.id.0 == src && (season.is_none() || e.season == season)) {
+        match e.state {
+            EpState::Skipped => continue,
+            EpState::Watched => watched += 1,
+            _ => {
+                // files opened from disk are not one show: no mean length for them
+                let d = if e.dur > 0.0 { e.dur } else if e.local { 0.0 } else { avg };
+                known &= d > 0.0;
+                left += (d - e.resume).max(0.0);
+            }
+        }
+        total += 1;
+    }
+    let mut info = format!("{watched} of {total} watched");
+    if watched < total && known {
+        info += &format!("  \u{00B7}  about {} left", fmt_dur(left));
+    }
+    let name = match season {
+        Some(n) => format!("Season {n}"),
+        None => source.map(|s| s.name.clone()).unwrap_or_default(),
+    };
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(8), HOVER);
+    }
+    let indent = if season.is_some() { 14.0 } else { 0.0 };
+    let x = rect.left() + 8.0 + indent;
+    // chevron
+    let c = egui::pos2(x + 4.0, rect.top() + 19.0);
+    let pts = if folded {
+        vec![c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0)]
+    } else {
+        vec![c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)]
+    };
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, MUTED)));
+    let width = rect.right() - x - 26.0;
+    let size = if season.is_some() { 12.5 } else { 13.5 };
+    let title = p.layout_no_wrap(name, FontId::new(size, FontFamily::Name(SEMIBOLD.into())), TEXT);
+    p.with_clip_rect(egui::Rect::from_min_size(egui::pos2(x + 16.0, rect.top()), vec2(width, ROW_H))).galley(egui::pos2(x + 16.0, rect.top() + 10.0), title, TEXT);
+    p.text(egui::pos2(x + 16.0, rect.top() + 31.0), egui::Align2::LEFT_TOP, info, FontId::new(11.5, FontFamily::Proportional), MUTED);
+    // progress line
+    let track = egui::Rect::from_min_size(egui::pos2(x + 16.0, rect.bottom() - 6.0), vec2(width, 2.0));
+    p.rect_filled(track, CornerRadius::same(1), BORDER);
+    if total > 0 && watched > 0 {
+        let mut done = track;
+        done.set_width(width * watched as f32 / total as f32);
+        p.rect_filled(done, CornerRadius::same(1), TERT);
+    }
+    resp.on_hover_text("Click folds or unfolds these episodes. Time left counts the episodes not watched yet. An episode that was never opened counts with the mean length of the opened ones.")
+        .clicked()
+}
+
 struct App {
     backend: backend::Backend,
+    mini: Option<Mini>,
+    /// Lists and seasons folded in the playlist: (source id, season or WHOLE).
+    folded_shows: HashSet<(usize, u32)>,
+    confirm_history: bool,
     /// Edited live by the widgets.
     settings: Settings,
     /// Last copy sent to the backend.
@@ -937,7 +1083,7 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 
 /// Sections of the options panel and of the playlist panel, in display order.
 const LEFT_SECTIONS: &[&str] =
-    &["Enhancement", "Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Networks", "Keyboard shortcuts", "Windows", "About"];
+    &["Enhancement", "Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Networks", "History", "Keyboard shortcuts", "Windows", "About"];
 const RIGHT_SECTIONS: &[&str] = &["Add", "Speed limits", "Torrents", "Up next"];
 
 /// Section header with a chevron. A click folds or unfolds the section. Returns true when open.
@@ -1228,6 +1374,56 @@ impl App {
         self.backend.send(c);
     }
 
+    /// Mini player: a small window with only the video, above other windows. The second call
+    /// brings the window back as it was.
+    fn toggle_mini(&mut self, ctx: &egui::Context) {
+        if self.fullscreen {
+            self.backend.send(Cmd::Note("Leave fullscreen first. Then Ctrl+M opens the mini player.".to_string()));
+            return;
+        }
+        let vp = ctx.input(|i| i.viewport().clone());
+        let send = |c| ctx.send_viewport_cmd(c);
+        match self.mini.take() {
+            None => {
+                self.mini = Some(Mini {
+                    size: vp.inner_rect.map(|r| r.size()),
+                    pos: vp.outer_rect.map(|r| r.min),
+                    maximized: vp.maximized.unwrap_or(false),
+                    on_top: self.on_top,
+                });
+                send(egui::ViewportCommand::Maximized(false));
+                send(egui::ViewportCommand::MinInnerSize(vec2(240.0, 135.0)));
+                let (w, h) = self.settings.mini_size;
+                send(egui::ViewportCommand::InnerSize(vec2(w.clamp(240.0, 1600.0), h.clamp(135.0, 900.0))));
+                if let Some((x, y)) = self.settings.mini_pos {
+                    send(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                }
+                send(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                self.backend.send(Cmd::Note("Mini player. Ctrl+M brings the window back.".to_string()));
+            }
+            Some(m) => {
+                if let Some(r) = vp.inner_rect {
+                    self.settings.mini_size = (r.width(), r.height());
+                }
+                if let Some(r) = vp.outer_rect {
+                    self.settings.mini_pos = Some((r.min.x, r.min.y));
+                }
+                send(egui::ViewportCommand::MinInnerSize(vec2(900.0, 560.0)));
+                if let Some(size) = m.size {
+                    send(egui::ViewportCommand::InnerSize(size));
+                }
+                if let Some(pos) = m.pos {
+                    send(egui::ViewportCommand::OuterPosition(pos));
+                }
+                if m.maximized {
+                    send(egui::ViewportCommand::Maximized(true));
+                }
+                self.on_top = m.on_top;
+                send(egui::ViewportCommand::WindowLevel(if m.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
+            }
+        }
+    }
+
     fn toggle_on_top(&mut self, ctx: &egui::Context) {
         self.on_top = !self.on_top;
         let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -1364,6 +1560,9 @@ impl App {
             job.append(&name, 0.0, fmt(TEXT));
             if !v.play_estimate.is_empty() {
                 job.append(&format!("   {}", v.play_estimate), 0.0, fmt(MUTED));
+            }
+            if !v.sleep_note.is_empty() {
+                job.append(&format!("   {}", v.sleep_note), 0.0, fmt(MUTED));
             }
             let w = (bar.width() - 640.0).max(160.0);
             let rect = egui::Rect::from_center_size(bar.center(), vec2(w, 20.0));
@@ -1825,11 +2024,12 @@ impl App {
         };
         // keep the current (or next) episode in view when it changes
         let target = v.playing.or_else(|| v.episodes.iter().find(upcoming).map(|e| e.id));
+        let rows = series_rows(v, &self.folded_shows);
         ui.spacing_mut().item_spacing.y = 3.0;
         let mut area = egui::ScrollArea::vertical().id_salt("playlist").auto_shrink([false, false]);
         if target != self.scroll_target {
             self.scroll_target = target;
-            if let Some(idx) = target.and_then(|t| v.episodes.iter().position(|e| e.id == t)) {
+            if let Some(idx) = target.and_then(|t| rows.iter().position(|r| matches!(r, Row::Ep(i) if v.episodes[*i].id == t))) {
                 area = area.vertical_scroll_offset((idx as f32 - 2.0).max(0.0) * (ROW_H + 2.0));
             }
         }
@@ -1905,12 +2105,33 @@ impl App {
         }
         let any = !self.sel.is_empty();
         let mut pick: Option<(EpId, bool)> = None;
-        area.show_rows(ui, ROW_H, v.episodes.len(), |ui, range| {
-            for e in &v.episodes[range] {
-                let mark = if self.sel.contains(&e.id) { Some(true) } else if any { Some(false) } else { None };
-                ui.push_id(e.id, |ui| Self::ep_row(ui, e, idle, eta, mark, &mut action, &mut menu, &mut pick));
+        let mut fold: Option<(usize, u32)> = None;
+        area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                match *row {
+                    Row::Ep(i) => {
+                        let e = &v.episodes[i];
+                        let mark = if self.sel.contains(&e.id) { Some(true) } else if any { Some(false) } else { None };
+                        ui.push_id(e.id, |ui| Self::ep_row(ui, e, idle, eta, mark, &mut action, &mut menu, &mut pick));
+                    }
+                    Row::Show(src) => {
+                        if group_row(ui, v, src, None, self.folded_shows.contains(&(src, WHOLE))) {
+                            fold = Some((src, WHOLE));
+                        }
+                    }
+                    Row::Season(src, n) => {
+                        if group_row(ui, v, src, Some(n), self.folded_shows.contains(&(src, n))) {
+                            fold = Some((src, n));
+                        }
+                    }
+                }
             }
         });
+        if let Some(key) = fold {
+            if !self.folded_shows.remove(&key) {
+                self.folded_shows.insert(key);
+            }
+        }
         if let Some((id, on_box)) = pick {
             let index = |id: EpId| v.episodes.iter().position(|e| e.id == id);
             match (shift, self.sel_anchor.and_then(index), index(id)) {
@@ -2710,6 +2931,23 @@ impl App {
                     });
                 });
             });
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Link("Change")).tip("Chooses another folder for clips.").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            s.clip_dir = dir.to_string_lossy().into_owned();
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let shown = if s.clip_dir.is_empty() { "Clips: folder \"clips\" next to the app".to_string() } else { format!("Clips: {}", s.clip_dir) };
+                        ui.add(egui::Label::new(muted(shown)).truncate())
+                            .tip("Where Ctrl+K saves a clip. Mark the start with [ and the end with ] first. The clip is encoded again as H.264 video with AAC sound, with the subtitles that show. A clip of 1 minute takes a few seconds on most PCs.");
+                    });
+                });
+            });
+            if !v.clip_note.is_empty() {
+                ui.add(egui::Label::new(muted(v.clip_note.as_str())).wrap());
+            }
             toggle_row(ui, &mut s.show_fps, "FPS counter", "Shows frames per second and dropped frames in a corner of the video. Dropped frames above 0 mean the preset is too heavy for this GPU.");
         });
         if open_shots {
@@ -2731,6 +2969,36 @@ impl App {
             );
             toggle_row(ui, &mut s.remember_speed, "Remember speed", "Keeps the playback speed between runs. Off starts every run at 1.00x.");
             toggle_row(ui, &mut s.autoplay, "Autoplay next episode", "Starts the next episode when one ends.");
+            {
+                let mut options: Vec<(&str, &str)> = vec![
+                    ("off", "Off"),
+                    ("end", "After this episode"),
+                    ("eps 2", "After 2 episodes"),
+                    ("eps 3", "After 3 episodes"),
+                    ("min 15", "In 15 minutes"),
+                    ("min 30", "In 30 minutes"),
+                    ("min 45", "In 45 minutes"),
+                    ("min 60", "In 60 minutes"),
+                    ("min 90", "In 90 minutes"),
+                ];
+                let now = v.sleep_note.trim_start_matches("Sleep timer: ").to_string();
+                let now = now.chars().take(1).flat_map(char::to_uppercase).chain(now.chars().skip(1)).collect::<String>();
+                let mut pick = if now.is_empty() { "off".to_string() } else { String::new() };
+                if !now.is_empty() {
+                    options.insert(0, ("", now.as_str()));
+                }
+                let before = pick.clone();
+                combo_named(
+                    ui,
+                    "Sleep timer",
+                    "Ends playback after a set time or a set number of episodes. By time, the video pauses. By episodes, the next one does not start. The app stays open and the PC stays on. Alt+Z shows this list on the video. Alt+X adds 15 minutes or 1 episode.",
+                    &mut pick,
+                    &options,
+                );
+                if pick != before {
+                    backend.send(Cmd::Sleep(pick));
+                }
+            }
             slider_row(
                 ui,
                 "Next episode card",
@@ -2799,6 +3067,7 @@ impl App {
         section(ui, "Downloads", |ui| {
             slider_row(ui, "Download ahead", "Number of episodes downloaded ahead of the one playing. A higher number uses more disk space.", &mut s.prefetch, d.prefetch, 0..=10, 1.0, 0, " eps");
             toggle_row(ui, &mut s.ask_files, "Choose files when adding", "Shows the file list each time a torrent is added, so that only the chosen files download.");
+            toggle_row(ui, &mut s.hide_emptied, "Hide emptied files", "Sets the Windows Hidden attribute on torrent files in the download folder that hold no playable data: watched episodes after their data is deleted, and placeholders of episodes that are not downloading yet. Emptied files stay as hidden placeholders because neighbouring episodes share small parts with them. Windows shows them when 'Hidden items' is on. Off shows all files again.");
             slider_row(
                 ui,
                 "Stop below",
@@ -2889,6 +3158,59 @@ impl App {
                 if v.net_on {
                     ui.label(muted(format!("Total  \u{00B7}  down {}  \u{00B7}  up {}", fmt_speed(total.0), fmt_speed(total.1))));
                 }
+            }
+        });
+        let confirm = &mut self.confirm_history;
+        section(ui, "History", |ui| {
+            let line = |ui: &mut egui::Ui, label: &str, (secs, eps): (f64, u32)| {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(muted(format!("{}, {} {}", fmt_dur(secs), eps, if eps == 1 { "episode" } else { "episodes" })));
+                    });
+                });
+            };
+            let today = backend::today();
+            let now = day_no(&today).unwrap_or(0);
+            let h = &v.history;
+            let age = |d: &DayStat| day_no(&d.date).map(|x| now - x).filter(|a| *a >= 0);
+            let within = |n: i64| day_sum(h.iter().filter(|d| age(d).is_some_and(|a| a < n)));
+            line(ui, "Today", within(1));
+            line(ui, "Last 7 days", within(7));
+            line(ui, "Last 30 days", within(30));
+            if let Some(first) = h.first().filter(|d| age(d).is_some_and(|a| a >= 30)) {
+                line(ui, &format!("Since {}", first.date), day_sum(h.iter()));
+            }
+            // one bar per day, the last 14 days, today at the right
+            let days: Vec<DayStat> = (0..14).rev().map(|back| h.iter().find(|d| age(d) == Some(back)).cloned().unwrap_or_default()).collect();
+            let top = days.iter().map(|d| d.secs).fold(0.0, f64::max);
+            if top > 0.0 {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::hover());
+                let w = rect.width() / 14.0;
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER));
+                for (i, d) in days.iter().enumerate().filter(|(_, d)| d.secs > 0.0) {
+                    let slot = egui::Rect::from_min_size(egui::pos2(rect.left() + i as f32 * w, rect.top()), vec2(w - 3.0, rect.height()));
+                    let bar_h = (d.secs / top) as f32 * (rect.height() - 2.0) + 2.0;
+                    let bar = egui::Rect::from_min_max(egui::pos2(slot.left(), slot.bottom() - bar_h), slot.max);
+                    ui.painter().rect_filled(bar, CornerRadius::same(2), if d.date == today { MUTED } else { TERT });
+                    ui.interact(slot, ui.scope_id().with(("day", i)), egui::Sense::hover())
+                        .on_hover_text(format!("{}: {}, {} {}", d.date, fmt_dur(d.secs), d.eps, if d.eps == 1 { "episode" } else { "episodes" }));
+                }
+            }
+            ui.add(egui::Label::new(muted("Counts the time the video plays, per day. An episode counts when it reaches the watched mark. The list stays in the data folder on this PC.")).wrap());
+            if *confirm {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Delete the watch history? It cannot be brought back.");
+                    if ui.button(RichText::new("Delete").color(RED)).clicked() {
+                        backend.send(Cmd::ClearHistory);
+                        *confirm = false;
+                    }
+                    if ui.button("Keep").clicked() {
+                        *confirm = false;
+                    }
+                });
+            } else if !h.is_empty() && ui.add(Link("Clear history")).tip("Deletes the watch history after a second click on Delete. Watched marks of episodes stay.").clicked() {
+                *confirm = true;
             }
         });
         section(ui, "Windows", |ui| {
@@ -2997,6 +3319,7 @@ impl eframe::App for App {
                     COLLAPSED.with(|c| c.borrow_mut().retain(|t| t != "Keyboard shortcuts"));
                 }
                 "on-top" => self.toggle_on_top(&ctx),
+                "mini" => self.toggle_mini(&ctx),
                 "focus" if !test_bg() => {
                     // a second copy was started: come to the front
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -3115,7 +3438,7 @@ impl eframe::App for App {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| self.jump_field(ui, &v));
                 });
         }
-        if !self.fullscreen {
+        if !self.fullscreen && self.mini.is_none() {
             egui::Panel::top("header")
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(8, 0)))
                 .resizable(false)
@@ -3227,6 +3550,9 @@ impl eframe::App for App {
         if !(playing && v.started) && !ctx.egui_wants_keyboard_input() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::T)) {
             self.toggle_on_top(&ctx);
         }
+        if !(playing && v.started) && !ctx.egui_wants_keyboard_input() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
+            self.toggle_mini(&ctx);
+        }
         // a video that starts during the countdown cancels it (the view can still show the old one for a frame)
         if !playing {
             self.countdown_idle = true;
@@ -3311,7 +3637,7 @@ impl eframe::App for App {
                 _ => None,
             }
         });
-        if let Some(r) = rect.filter(|_| !test && !self.fullscreen) {
+        if let Some(r) = rect.filter(|_| !test && !self.fullscreen && self.mini.is_none()) {
             match self.win_seen {
                 Some((seen, since)) if seen == r => {
                     if since.elapsed() >= Duration::from_secs(1) && self.settings.window != Some(r) {
