@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.9.4 (2026-12-13)
+
+- Fixed: the playlist jumped over watched episodes when the episode started by hand was not marked watched itself, for example one that was half played. Now every episode you start by hand (double-click, play button, Previous) continues in order: the watched episodes after it go back into the playlist.
+
 1.9.3 (2026-12-13)
 
 - A rewatch continues in order. Start a watched episode again and the watched episodes after it in the same list go back into the playlist: after episode 27 comes 28, not the episode you had reached before. They download again ahead of playback like any other episode.

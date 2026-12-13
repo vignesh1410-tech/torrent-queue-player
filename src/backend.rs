@@ -596,11 +596,11 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
     backend
 }
 
-/// Positions in `ids` after `id` that are watched, when `id` itself is watched; else none.
+/// Positions in `ids` after `id` that are watched.
 fn later_watched(ids: &[usize], id: usize, watched: impl Fn(usize) -> bool) -> Vec<usize> {
     match ids.iter().position(|x| *x == id) {
-        Some(at) if watched(at) => (at + 1..ids.len()).filter(|i| watched(*i)).collect(),
-        _ => Vec::new(),
+        Some(at) => (at + 1..ids.len()).filter(|i| watched(*i)).collect(),
+        None => Vec::new(),
     }
 }
 
@@ -823,6 +823,13 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         cmd(Cmd::Play(Some(first)));
         case!("per-show style: local files get their own preset back", until(&view, 25, |v| v.playing == Some(first) && v.started && v.settings.shader == "off").await);
         case!("rewatch: the watched episodes after it are back in the playlist", all_watched && locals.len() > 1 && locals[0] == first && snap().episodes.iter().filter(|e| e.local && e.id != first).all(|e| e.state != EpState::Watched));
+        cmd(Cmd::Stop);
+        let _ = until(&view, 8, |v| v.playing.is_none()).await;
+        cmd(Cmd::Skip(locals[1]));
+        let marked = until(&view, 5, |v| v.episodes.iter().any(|e| e.id == locals[1] && e.state == EpState::Watched)).await;
+        cmd(Cmd::Play(Some(first)));
+        let _ = until(&view, 25, |v| v.playing == Some(first) && v.started).await;
+        case!("rewatch: starting an episode that is not watched brings the watched ones after it back too", marked && snap().episodes.iter().any(|e| e.id == locals[1] && e.state != EpState::Watched));
         cmd(Cmd::Stop);
         let _ = until(&view, 8, |v| v.playing.is_none()).await;
         case!("per-show style: stored for both shows", state()["profiles"].as_object().is_some_and(|m| m.len() >= 2 && m.values().any(|p| p["shader"] == "nis")));
@@ -1913,17 +1920,30 @@ impl Core {
         true
     }
 
-    /// Starts a rewatch at `id`: that episode and the watched ones after it in the same list go
-    /// back into the playlist, so playback continues in order from there. Does nothing when
-    /// `id` is not watched. Returns true when the torrent is loading again and play has to wait.
+    /// The user starts `id` by hand: that episode and the watched ones after it in the same list
+    /// go back into the playlist, so playback continues in order from there. Returns true when
+    /// the torrent is loading again and play has to wait.
     async fn rewatch_from(&mut self, id: EpId) -> bool {
         let Some(s) = self.sources.iter().find(|s| s.id == id.0) else { return false };
+        let local = s.local;
         let ids: Vec<usize> = s.files.iter().map(|f| f.file_id).collect();
         let keys: Vec<String> = s.files.iter().map(|f| s.key(f)).collect();
+        let mut later = false;
         for i in later_watched(&ids, id.1, |i| self.watched.contains(&keys[i])) {
-            self.watched.remove(&keys[i]);
+            later |= self.watched.remove(&keys[i]);
         }
-        self.unwatch(id).await
+        if self.unwatch(id).await {
+            return true;
+        }
+        if later {
+            self.persist();
+            // the episode itself was not watched: the torrent still has to pick the later files up again
+            if !local && self.playing.is_none() {
+                self.reload_source(id.0).await;
+                return true;
+            }
+        }
+        false
     }
 
     async fn on_added(&mut self, src: usize, res: Result<Handle, String>) {
@@ -4958,11 +4978,12 @@ mod tests {
     #[test]
     fn rewatch_puts_later_watched_back() {
         let ids = [10, 11, 12, 13, 14];
-        let watched = |i: usize| i <= 3;
-        // rewatch the second: the two watched ones after it come back, the unwatched last one is not touched
+        let watched = |i: usize| i == 0 || i == 2 || i == 3;
+        // start the first: the two watched ones after it come back, the unwatched ones are not touched
+        assert_eq!(later_watched(&ids, 10, watched), vec![2, 3]);
+        // the started episode does not have to be watched itself
         assert_eq!(later_watched(&ids, 11, watched), vec![2, 3]);
-        // an episode that is not watched changes nothing
-        assert!(later_watched(&ids, 14, watched).is_empty());
+        assert!(later_watched(&ids, 13, watched).is_empty());
         assert!(later_watched(&ids, 99, watched).is_empty());
     }
 
