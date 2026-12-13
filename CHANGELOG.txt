@@ -1,6 +1,11 @@
 Torrent Queue Player - changes
 ==============================
 
+1.9.2 (2026-12-13)
+
+- Going back is one step. A double-click or the play button on any episode starts it while another one plays; the player switches to it. Before, playback had to be stopped first.
+- Watched episodes have a play button too, and "Play again" in their menu. The data of a watched torrent episode was deleted, so it downloads again and plays while it downloads.
+
 1.9.1 (2026-12-13)
 
 - Playback pauses when the laptop lid closes, the screen turns off or Windows goes to sleep. Downloads are not changed. Options, Keyboard shortcuts, "Lid and screen" switches it off. The app only listens to Windows and never puts the computer to sleep.

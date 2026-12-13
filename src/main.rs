@@ -2403,7 +2403,8 @@ impl App {
             .find(|e| matches!(e.state, EpState::Streaming | EpState::Downloading))
             .filter(|_| v.down_bps > 1.0)
             .map(|e| (e.id, e.size.saturating_sub(e.downloaded) as f64 / v.down_bps));
-        let idle = v.playing.is_none() && v.mpv_found;
+        // an episode can start while another one plays: the player switches to it
+        let can_play = v.mpv_found;
         let mut action: Option<Cmd> = None;
         let mut menu: Option<EpId> = None;
 
@@ -2475,7 +2476,7 @@ impl App {
                     Row::Ep(i) => {
                         let e = &v.episodes[i];
                         let mark = if self.sel.contains(&e.id) { Some(true) } else if any { Some(false) } else { None };
-                        ui.push_id(e.id, |ui| Self::ep_row(ui, e, idle, eta, mark, &mut action, &mut menu, &mut pick));
+                        ui.push_id(e.id, |ui| Self::ep_row(ui, e, can_play, eta, mark, &mut action, &mut menu, &mut pick));
                     }
                     Row::Show(src) => {
                         if group_row(ui, v, src, None, self.folded_shows.contains(&(src, WHOLE))) {
@@ -2512,7 +2513,7 @@ impl App {
             }
         }
         if let Some(e) = menu.and_then(|id| v.episodes.iter().find(|e| e.id == id)) {
-            action = self.row_menu(ui.ctx(), e, idle);
+            action = self.row_menu(ui.ctx(), e, can_play);
         }
         if let Some(c) = action {
             self.send(c);
@@ -2520,7 +2521,7 @@ impl App {
     }
 
     /// Right-click / "..." menu of a playlist row.
-    fn row_menu(&mut self, ctx: &egui::Context, e: &EpView, idle: bool) -> Option<Cmd> {
+    fn row_menu(&mut self, ctx: &egui::Context, e: &EpView, can_play: bool) -> Option<Cmd> {
         use video::MenuItem;
         let vw = self.video.as_ref()?;
         let id = e.id;
@@ -2530,7 +2531,7 @@ impl App {
         let it = |id: u32, label: &str, enabled: bool| MenuItem::Item(id, label.to_string(), false, enabled);
         let items = if e.local {
             vec![
-                it(1, "Play", idle),
+                it(1, "Play", can_play && !active),
                 MenuItem::Separator,
                 it(5, "Mark watched (the file stays)", !gone && !active),
                 it(6, "Mark unwatched", e.state == EpState::Watched),
@@ -2541,7 +2542,7 @@ impl App {
             ]
         } else {
             vec![
-            it(1, if complete || gone { "Play" } else { "Play now (while it downloads)" }, idle),
+            it(1, if e.state == EpState::Watched { "Play again (downloads it again)" } else if complete || gone { "Play" } else { "Play now (while it downloads)" }, can_play && !active),
             MenuItem::Separator,
             it(2, "Download now", !gone && !complete && e.state != EpState::Downloading && !active),
             if e.state == EpState::Paused {
@@ -2583,7 +2584,7 @@ impl App {
     fn ep_row(
         ui: &mut egui::Ui,
         e: &EpView,
-        idle: bool,
+        can_play: bool,
         eta: Option<(EpId, f64)>,
         // Some(ticked) while a selection exists
         mark: Option<bool>,
@@ -2599,9 +2600,6 @@ impl App {
         if resp.secondary_clicked() {
             *menu = Some(id);
         }
-        if resp.double_clicked() && idle {
-            *action = Some(Cmd::Play(Some(id)));
-        }
         let hot = ui.rect_contains_pointer(rect);
         let tick = egui::Rect::from_center_size(egui::pos2(rect.left() + 26.0, rect.center().y), vec2(16.0, 16.0));
         if resp.clicked() {
@@ -2611,6 +2609,9 @@ impl App {
         let p = ui.painter_at(rect);
         let playing = matches!(e.state, EpState::Playing | EpState::Streaming);
         let dim = matches!(e.state, EpState::Watched | EpState::Skipped);
+        if resp.double_clicked() && can_play && !playing {
+            *action = Some(Cmd::Play(Some(id)));
+        }
         if mark == Some(true) {
             p.rect_filled(rect, CornerRadius::same(8), CARD_HI());
         }
@@ -2666,9 +2667,16 @@ impl App {
                 if icon_button(ui, Icon::Dots, vec2(28.0, 28.0), false, true).tip("More actions").clicked() {
                     *menu = Some(id);
                 }
-                if !dim
-                    && icon_button(ui, Icon::Play, vec2(28.0, 28.0), false, idle)
-                        .tip(if e.progress >= 1.0 { "Play this episode" } else { "Play this episode now, while it downloads" })
+                if e.state != EpState::Skipped
+                    && !playing
+                    && icon_button(ui, Icon::Play, vec2(28.0, 28.0), false, can_play)
+                        .tip(if e.state == EpState::Watched && !e.local {
+                            "Play this episode again. Its data was deleted, so it downloads again"
+                        } else if e.progress >= 1.0 || e.local {
+                            "Play this episode"
+                        } else {
+                            "Play this episode now, while it downloads"
+                        })
                         .clicked()
                 {
                     *action = Some(Cmd::Play(Some(id)));

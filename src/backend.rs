@@ -792,6 +792,12 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         case!("next from the controls: episode 3 starts", until(&view, 25, |v| v.playing == Some(t[2]) && v.started).await);
         remote(&["prev"]);
         case!("previous: goes back one episode", until(&view, 40, |v| v.playing == Some(t[1]) && v.started).await);
+        cmd(Cmd::Play(Some(t[2])));
+        case!("play from the list while another episode plays: the player switches to it", until(&view, 40, |v| v.playing == Some(t[2]) && v.started).await);
+        let was_watched = snap().episodes.iter().any(|e| e.id == t[1] && e.state == EpState::Watched);
+        cmd(Cmd::Play(Some(t[1])));
+        case!("play from the list while another episode plays: an earlier episode starts again", until(&view, 40, |v| v.playing == Some(t[1]) && v.started).await);
+        lines.push(format!("INFO the earlier episode was {} before it started again", if was_watched { "watched" } else { "not watched" }));
         remote(&["next"]);
         let _ = until(&view, 25, |v| v.playing == Some(t[2]) && v.started).await;
         let _ = std::fs::remove_file(data.join("after-queue.txt"));
@@ -4065,6 +4071,14 @@ impl Core {
                 }
                 Cmd::Play(id) => {
                     match id {
+                        // another episode plays: close it and start this one, watched or not
+                        Some(id) if self.playing.is_some() => {
+                            if self.playing != Some(id) && self.order().contains(&id) {
+                                self.after_exit = Some(id);
+                                self.stop_chain = true;
+                                self.mpv_send(json!(["quit"]));
+                            }
+                        }
                         // a watched episode has to be downloaded again first
                         Some(id) if self.playing.is_none() && self.unwatch(id).await => {
                             self.mark_earlier(id);
