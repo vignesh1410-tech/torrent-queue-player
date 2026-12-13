@@ -304,6 +304,8 @@ pub struct Settings {
     pub media_global: bool,
     /// A game controller (XInput) controls playback while the window is in front.
     pub controller: bool,
+    /// Playback pauses when the lid closes, the screen goes off or Windows goes to sleep.
+    pub pause_on_lid: bool,
     /// Torrent files without playable data get the Windows Hidden attribute.
     pub hide_emptied: bool,
     /// "Next episode" card: seconds before the end at which it appears (0 = never).
@@ -809,6 +811,7 @@ impl Default for Settings {
             accent: String::new(),
             media_global: false,
             controller: true,
+            pause_on_lid: true,
             sched_on: false,
             day_start: "07:00".to_string(),
             night_start: "23:00".to_string(),

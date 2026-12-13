@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::net;
 use crate::keys;
 use crate::pad;
+use crate::power;
 use crate::update;
 use crate::upnp;
 use crate::stream::{self, Registry};
@@ -574,10 +575,15 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
             tokio::spawn(instance_task(instance_pipe(&paths.resource_dir), tx.clone(), shared.requests.clone()));
             pad::GLOBAL_MEDIA.store(settings.media_global, AtomicOrdering::Relaxed);
             pad::CONTROLLER.store(settings.controller, AtomicOrdering::Relaxed);
+            power::PAUSE_ON_LID.store(settings.pause_on_lid, AtomicOrdering::Relaxed);
             // background tests drive these with commands; real keys and controllers stay out of them
             if std::env::var_os("TQP_TEST_BG").is_none() {
                 let to_core = tx.clone();
                 pad::start(move |name| {
+                    let _ = to_core.send(Msg::Cmd(Cmd::Pad(name.to_string())));
+                });
+                let to_core = tx.clone();
+                power::start(move |name| {
                     let _ = to_core.send(Msg::Cmd(Cmd::Pad(name.to_string())));
                 });
             }
@@ -857,6 +863,13 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
     case!("shortcut editor: a key added by the user works in mpv", up && merged.contains("F7 cycle pause") && until(&view, 5, |v| v.paused).await);
     cmd(Cmd::Pad("play-pause".into()));
     case!("media keys and controller: play/pause resumes", until(&view, 5, |v| !v.paused).await);
+    cmd(Cmd::Pad("pause".into()));
+    case!("lid closed or screen off: playback pauses", until(&view, 5, |v| v.paused).await);
+    cmd(Cmd::Pad("pause".into()));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    case!("lid closed or screen off: a second notice leaves it paused", snap().paused);
+    cmd(Cmd::Pad("play-pause".into()));
+    case!("lid closed or screen off: play/pause resumes afterwards", until(&view, 5, |v| !v.paused).await);
     let pos = snap().pos;
     cmd(Cmd::Pad("seek-forward".into()));
     case!("media keys and controller: seek goes 5 s forward", until(&view, 5, |v| v.pos >= pos + 4.0).await);
@@ -4098,6 +4111,8 @@ impl Core {
                             self.mpv_send(json!(["script-binding", "uosc/flash-pause-indicator"]));
                         }
                         "play-pause" => self.play(None),
+                        // lid closed, screen off or Windows going to sleep
+                        "pause" if playing => self.mpv_send(json!(["set_property", "pause", true])),
                         "next" if playing => self.remote(&["next".to_string()]),
                         "prev" if playing => self.prev(),
                         "stop" if playing => self.remote(&["stop".to_string()]),
@@ -4289,6 +4304,7 @@ impl Core {
                     let old = std::mem::replace(&mut self.settings, new);
                     pad::GLOBAL_MEDIA.store(self.settings.media_global, AtomicOrdering::Relaxed);
                     pad::CONTROLLER.store(self.settings.controller, AtomicOrdering::Relaxed);
+                    power::PAUSE_ON_LID.store(self.settings.pause_on_lid, AtomicOrdering::Relaxed);
                     self.apply_live(&old, &self.settings);
                     self.apply_limits();
                     self.persist();

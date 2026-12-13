@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.9.1 (2026-12-13)
+
+- Playback pauses when the laptop lid closes, the screen turns off or Windows goes to sleep. Downloads are not changed. Options, Keyboard shortcuts, "Lid and screen" switches it off. The app only listens to Windows and never puts the computer to sleep.
+
 1.9.0 (2026-12-13)
 
 - Shortcut editor (Options, Keyboard shortcuts): every action with its keys. "Add key" takes the next key press. A key that another action has gives a warning with Replace and Cancel. Layouts "PotPlayer" (the one the app comes with) and "mpv default", with Undo. Changes are saved in data/input.conf and count after the bundled file, which is not changed. Without changes that file does not exist.

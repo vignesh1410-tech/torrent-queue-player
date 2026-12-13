@@ -3,6 +3,7 @@
 mod backend;
 mod keys;
 mod pad;
+mod power;
 mod theme;
 mod net;
 mod update;
@@ -3805,6 +3806,9 @@ impl App {
         ui.add(egui::Label::new(muted("The media keys of the keyboard (play/pause, next, previous, stop) work while this window is in front.")).wrap());
         toggle_row(ui, &mut self.settings.media_global, "Media keys in other programs too", "The media keys act on this app while another program is in front. Other players that listen to these keys react as well. Off: only while this window is in front.");
         toggle_row(ui, &mut self.settings.controller, "Use a game controller", "While this window is in front: A plays or pauses, the bumpers go to the previous or next episode, the triggers, the left stick and D-pad left or right seek 5 s, D-pad up or down change the volume. For Xbox-style controllers (XInput).");
+        ui.add_space(6.0);
+        ui.label(RichText::new("Lid and screen").color(TEXT()));
+        toggle_row(ui, &mut self.settings.pause_on_lid, "Pause when the lid closes or the screen goes off", "Playback pauses when the laptop lid closes, the screen turns off or Windows goes to sleep. Downloads are not changed. The app only listens to Windows: it never puts the computer to sleep.");
     }
 }
 
