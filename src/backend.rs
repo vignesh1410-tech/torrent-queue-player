@@ -596,6 +596,14 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
     backend
 }
 
+/// Positions in `ids` after `id` that are watched, when `id` itself is watched; else none.
+fn later_watched(ids: &[usize], id: usize, watched: impl Fn(usize) -> bool) -> Vec<usize> {
+    match ids.iter().position(|x| *x == id) {
+        Some(at) if watched(at) => (at + 1..ids.len()).filter(|i| watched(*i)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The download window over the whole playlist in its order: the entry at `start` and the next
 /// `prefetch` entries. `held(i)` leaves entry i out without using up a place. A torrent further
 /// down the playlist gets nothing until the window reaches its first episode.
@@ -809,8 +817,12 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         case!("end of playlist: the countdown runs out and asks to close the app", std::fs::read_to_string(data.join("after-queue.txt")).is_ok_and(|t| t == "close the app"));
+        let locals: Vec<EpId> = snap().episodes.iter().filter(|e| e.local).map(|e| e.id).collect();
+        locals.iter().for_each(|id| cmd(Cmd::Skip(*id)));
+        let all_watched = until(&view, 5, |v| v.episodes.iter().filter(|e| e.local).all(|e| e.state == EpState::Watched)).await;
         cmd(Cmd::Play(Some(first)));
         case!("per-show style: local files get their own preset back", until(&view, 25, |v| v.playing == Some(first) && v.started && v.settings.shader == "off").await);
+        case!("rewatch: the watched episodes after it are back in the playlist", all_watched && locals.len() > 1 && locals[0] == first && snap().episodes.iter().filter(|e| e.local && e.id != first).all(|e| e.state != EpState::Watched));
         cmd(Cmd::Stop);
         let _ = until(&view, 8, |v| v.playing.is_none()).await;
         case!("per-show style: stored for both shows", state()["profiles"].as_object().is_some_and(|m| m.len() >= 2 && m.values().any(|p| p["shader"] == "nis")));
@@ -1899,6 +1911,19 @@ impl Core {
         self.persist();
         self.reload_source(id.0).await;
         true
+    }
+
+    /// Starts a rewatch at `id`: that episode and the watched ones after it in the same list go
+    /// back into the playlist, so playback continues in order from there. Does nothing when
+    /// `id` is not watched. Returns true when the torrent is loading again and play has to wait.
+    async fn rewatch_from(&mut self, id: EpId) -> bool {
+        let Some(s) = self.sources.iter().find(|s| s.id == id.0) else { return false };
+        let ids: Vec<usize> = s.files.iter().map(|f| f.file_id).collect();
+        let keys: Vec<String> = s.files.iter().map(|f| s.key(f)).collect();
+        for i in later_watched(&ids, id.1, |i| self.watched.contains(&keys[i])) {
+            self.watched.remove(&keys[i]);
+        }
+        self.unwatch(id).await
     }
 
     async fn on_added(&mut self, src: usize, res: Result<Handle, String>) {
@@ -4033,7 +4058,7 @@ impl Core {
                     self.persist();
                 }
                 if let Some(id) = self.after_exit.take() {
-                    if self.unwatch(id).await {
+                    if self.rewatch_from(id).await {
                         self.pending_play = Some(id);
                     } else {
                         self.play(Some(id));
@@ -4080,7 +4105,7 @@ impl Core {
                             }
                         }
                         // a watched episode has to be downloaded again first
-                        Some(id) if self.playing.is_none() && self.unwatch(id).await => {
+                        Some(id) if self.playing.is_none() && self.rewatch_from(id).await => {
                             self.mark_earlier(id);
                             self.pending_play = Some(id);
                         }
@@ -4930,6 +4955,17 @@ fn number_files(files: &mut [EpFile]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rewatch_puts_later_watched_back() {
+        let ids = [10, 11, 12, 13, 14];
+        let watched = |i: usize| i <= 3;
+        // rewatch the second: the two watched ones after it come back, the unwatched last one is not touched
+        assert_eq!(later_watched(&ids, 11, watched), vec![2, 3]);
+        // an episode that is not watched changes nothing
+        assert!(later_watched(&ids, 14, watched).is_empty());
+        assert!(later_watched(&ids, 99, watched).is_empty());
+    }
+
     #[test]
     fn numbers() {
         assert_eq!(episode_number("[Group] Naruto - 026 [1080p][x265].mkv"), Some(26));

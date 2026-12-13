@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.9.3 (2026-12-13)
+
+- A rewatch continues in order. Start a watched episode again and the watched episodes after it in the same list go back into the playlist: after episode 27 comes 28, not the episode you had reached before. They download again ahead of playback like any other episode.
+
 1.9.2 (2026-12-13)
 
 - Going back is one step. A double-click or the play button on any episode starts it while another one plays; the player switches to it. Before, playback had to be stopped first.
