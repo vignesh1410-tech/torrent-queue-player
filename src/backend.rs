@@ -596,6 +596,13 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
     backend
 }
 
+/// Removes the bookmark nearest to `at`, when one lies within half a second. A time that went
+/// through a menu and back as text can differ in its last digits, so an exact match is not asked.
+fn remove_bookmark(list: &mut Vec<f64>, at: f64) -> bool {
+    let near = list.iter().enumerate().filter(|(_, t)| (**t - at).abs() <= 0.5).min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs())).map(|(i, _)| i);
+    near.map(|i| list.remove(i)).is_some()
+}
+
 /// Positions in `ids` after `id` that are watched.
 fn later_watched(ids: &[usize], id: usize, watched: impl Fn(usize) -> bool) -> Vec<usize> {
     match ids.iter().position(|x| *x == id) {
@@ -3504,13 +3511,15 @@ impl Core {
             }
             "bookmark-del" => {
                 let at: f64 = arg.parse().unwrap_or(-1.0);
+                let mut removed = false;
                 if let Some(list) = self.bookmarks.get_mut(&self.playing_key) {
-                    list.retain(|t| (t - at).abs() > 0.01);
+                    removed = remove_bookmark(list, at);
                     if list.is_empty() {
                         self.bookmarks.remove(&self.playing_key);
                     }
                 }
-                self.mpv_send(json!(["show-text", format!("Bookmark {} removed", fmt_clock(at)), 3000]));
+                let note = if removed { format!("Bookmark {} removed", fmt_clock(at)) } else { "That bookmark was not found. Open the list again (H).".to_string() };
+                self.mpv_send(json!(["show-text", note, 3000]));
                 self.persist();
             }
             "colour" => {
@@ -4985,6 +4994,17 @@ mod tests {
         assert_eq!(later_watched(&ids, 11, watched), vec![2, 3]);
         assert!(later_watched(&ids, 13, watched).is_empty());
         assert!(later_watched(&ids, 99, watched).is_empty());
+    }
+
+    #[test]
+    fn bookmark_removal_takes_the_nearest_one() {
+        let mut list = vec![10.0, 11.2, 83.416999];
+        assert!(remove_bookmark(&mut list, 83.417));
+        assert_eq!(list, vec![10.0, 11.2]);
+        assert!(remove_bookmark(&mut list, 10.4));
+        assert_eq!(list, vec![11.2]);
+        assert!(!remove_bookmark(&mut list, -1.0));
+        assert_eq!(list, vec![11.2]);
     }
 
     #[test]

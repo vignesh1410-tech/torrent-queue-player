@@ -1,6 +1,12 @@
 Torrent Queue Player - changes
 ==============================
 
+1.9.5 (2026-12-14)
+
+- Numpad keys (zoom, stretch and move the picture) work without a click on the video first. The shortcut editor takes numpad digits as numpad keys.
+- The "Add torrent" dialog keeps its buttons whole when the space between the panels is narrow.
+- Removing a bookmark takes the nearest one within half a second, and says so when none was found. Before, a removal could report success and remove nothing.
+
 1.9.4 (2026-12-13)
 
 - Fixed: the playlist jumped over watched episodes when the episode started by hand was not marked watched itself, for example one that was half played. Now every episode you start by hand (double-click, play button, Previous) continues in order: the watched episodes after it go back into the playlist.

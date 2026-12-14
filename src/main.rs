@@ -886,7 +886,25 @@ fn mpv_keys(events: &[egui::Event]) -> Vec<String> {
             _ => {}
         }
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        numpad_names(&mut out, |vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0);
+    }
     out
+}
+
+/// The window reports a numpad digit as the plain digit. Where the numpad key of that digit is
+/// held and the key of the digit row is not, the name becomes mpv's "KP1" ... "KP9", "KP0".
+/// `down` tells whether a virtual key is held (VK_NUMPAD0 = 0x60, digit row "0" = 0x30).
+fn numpad_names(names: &mut [String], down: impl Fn(i32) -> bool) {
+    for name in names {
+        let Some(d) = name.rsplit('+').next().filter(|b| b.len() == 1).and_then(|b| b.chars().next()).and_then(|c| c.to_digit(10)) else { continue };
+        if down(0x60 + d as i32) && !down(0x30 + d as i32) {
+            let at = name.len() - 1;
+            name.replace_range(at.., &format!("KP{d}"));
+        }
+    }
 }
 
 /// Intro and outro skipping of one source while it is edited in its card.
@@ -1918,7 +1936,8 @@ impl App {
             (st.to_s, st.to) = pairs.max().unwrap_or((0, 1));
         }
         let outer = ui.max_rect();
-        let size = vec2((outer.width() - 32.0).clamp(240.0, 680.0), (outer.height() - 32.0).clamp(200.0, 660.0));
+        // never wider than the space between the panels: a dialog that sticks out loses its buttons
+        let size = vec2((outer.width() - 32.0).min(680.0).max(240.0f32.min(outer.width() - 8.0)), (outer.height() - 32.0).clamp(200.0, 660.0));
         let frame = egui::Rect::from_center_size(outer.center(), size);
         ui.painter().rect_filled(frame, CornerRadius::same(12), CARD());
         ui.painter().rect_stroke(frame, CornerRadius::same(12), Stroke::new(1.0, BORDER()), egui::StrokeKind::Inside);
@@ -1986,8 +2005,9 @@ impl App {
             let videos: Vec<&ChooseFile> = c.files.iter().filter(|f| f.video).filter(shown).collect();
             let others: Vec<&ChooseFile> = c.files.iter().filter(|f| !f.video).filter(shown).collect();
 
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter by name").desired_width(200.0));
+            ui.horizontal_wrapped(|ui| {
+                let filter_w = 200.0f32.min(ui.available_width() - 8.0).max(80.0);
+                ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter by name").desired_width(filter_w));
                 if ui.button("Select all").on_hover_text("Ticks every episode shown.").clicked() {
                     st.checked.extend(videos.iter().map(|f| f.file_id));
                 }
@@ -2131,16 +2151,19 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let any = c.files.iter().any(|f| f.video && st.checked.contains(&f.file_id));
                 let label = if c.fresh { "Add to playlist" } else { "Save" };
-                if ui.add_enabled(any, primary(label, any).min_size(vec2(140.0, 34.0))).clicked() {
+                // both buttons stay whole in a narrow dialog; the hint gives way first
+                let narrow = ui.available_width() < 400.0;
+                let (main_w, cancel_w) = if ui.available_width() < 260.0 { (112.0, 64.0) } else { (140.0, 96.0) };
+                if ui.add_enabled(any, primary(label, any).min_size(vec2(main_w, 34.0))).clicked() {
                     let mut files: Vec<usize> = st.checked.iter().copied().collect();
                     files.sort_unstable();
                     done = Some(Cmd::ConfirmSource { id: c.id, files });
                 }
                 let hint = if c.fresh { "Removes this torrent." } else { "Keeps the file selection as it was." };
-                if ui.add(egui::Button::new("Cancel").min_size(vec2(96.0, 34.0))).on_hover_text(hint).clicked() {
+                if ui.add(egui::Button::new("Cancel").min_size(vec2(cancel_w, 34.0))).on_hover_text(hint).clicked() {
                     done = Some(Cmd::CancelSource(c.id));
                 }
-                if !any {
+                if !any && !narrow {
                     ui.label(muted("Tick at least one episode."));
                 }
             });
@@ -3784,7 +3807,7 @@ impl App {
                     ui.label(RichText::new("Press a key. Esc cancels.").small().color(ACCENT()));
                 } else if ui
                     .add(egui::Button::new(RichText::new("Add key").small().color(TERT())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FAINT())))
-                    .tip("Waits for the next key press and gives that key to this action. Numpad keys and mouse buttons cannot be told apart here: write those in data/input.conf.")
+                    .tip("Waits for the next key press and gives that key to this action. Numpad digits are taken as numpad keys. Mouse buttons cannot be taken here: write those in data/input.conf.")
                     .clicked()
                 {
                     self.key_capture = Some(a.cmd.clone());
@@ -4256,5 +4279,22 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.send(Cmd::Quit);
         std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numpad_digits_get_their_own_names() {
+        let mut names = vec!["4".to_string(), "Ctrl+6".to_string(), "5".to_string(), "LEFT".to_string(), "F5".to_string()];
+        // numpad 4 and numpad 6 are held; "5" comes from the digit row
+        numpad_names(&mut names, |vk| matches!(vk, 0x64 | 0x66 | 0x35));
+        assert_eq!(names, ["KP4", "Ctrl+KP6", "5", "LEFT", "F5"]);
+        // both keys of one digit held: the name stays as it is
+        let mut both = vec!["1".to_string()];
+        numpad_names(&mut both, |vk| matches!(vk, 0x61 | 0x31));
+        assert_eq!(both, ["1"]);
     }
 }
