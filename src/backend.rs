@@ -697,6 +697,20 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
     case!("sleep timer: 15 minutes added", until(&view, 4, |v| v.sleep_note.starts_with("Sleep timer: pauses in 44:")).await);
     remote(&["sleep", "off"]);
     case!("sleep timer: off", until(&view, 4, |v| v.sleep_note.is_empty()).await);
+    // one real minute: the timer has to pause playback by itself
+    if snap().duration >= 90.0 {
+        cmd(Cmd::Seek(2.0));
+        remote(&["sleep", "min", "1"]);
+        let set = Instant::now();
+        let paused = until(&view, 80, |v| v.paused).await;
+        case!("sleep timer: playback pauses after one real minute", paused && set.elapsed() >= Duration::from_secs(55) && snap().sleep_note.is_empty() && snap().playing == Some(first));
+        cmd(Cmd::Pad("play-pause".into()));
+        let _ = until(&view, 5, |v| !v.paused).await;
+        cmd(Cmd::Seek(8.0));
+        let _ = until(&view, 6, |v| v.pos >= 8.0).await;
+    } else {
+        lines.push(format!("INFO sleep timer over a real minute not run: the test file is {:.0} s long", snap().duration));
+    }
     remote(&["save-clip", "2", "6"]);
     let saved = until(&view, 40, |v| v.clip_note.starts_with("Clip saved: ")).await;
     let clip = PathBuf::from(snap().clip_note.trim_start_matches("Clip saved: "));
@@ -824,6 +838,16 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         case!("end of playlist: the countdown runs out and asks to close the app", std::fs::read_to_string(data.join("after-queue.txt")).is_ok_and(|t| t == "close the app"));
+        // rewatch inside a torrent: episodes 2 and 3 are watched and their data is still on disk
+        let both_watched = snap().episodes.iter().filter(|e| e.id == t[1] || e.id == t[2]).all(|e| e.state == EpState::Watched);
+        cmd(Cmd::Play(Some(t[1])));
+        case!("rewatch in a torrent: a watched episode starts again", both_watched && until(&view, 60, |v| v.playing == Some(t[1]) && v.started).await);
+        case!("rewatch in a torrent: the watched episode after it is back in the playlist", snap().episodes.iter().any(|e| e.id == t[2] && e.state != EpState::Watched));
+        let dur = snap().duration;
+        cmd(Cmd::Seek((dur - 3.0).max(0.0)));
+        case!("rewatch in a torrent: the next episode in order plays after it", until(&view, 40, |v| v.playing == Some(t[2]) && v.started).await);
+        cmd(Cmd::Stop);
+        let _ = until(&view, 8, |v| v.playing.is_none()).await;
         let locals: Vec<EpId> = snap().episodes.iter().filter(|e| e.local).map(|e| e.id).collect();
         locals.iter().for_each(|id| cmd(Cmd::Skip(*id)));
         let all_watched = until(&view, 5, |v| v.episodes.iter().filter(|e| e.local).all(|e| e.state == EpState::Watched)).await;
@@ -960,6 +984,25 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
             let _ = until(&view, 15, |v| by(v, "TwoS").is_none()).await;
         } else {
             case!("seasons: the test torrent was added", false);
+        }
+        // a long series in one torrent
+        let big = dir.join("Big.torrent");
+        if big.exists() {
+            let added = Instant::now();
+            cmd(Cmd::Add(big.to_string_lossy().into_owned()));
+            let listed = until(&view, 90, |v| by(v, "Big").is_some_and(|s| eps_of(v, s.id).len() == 500)).await;
+            let took = added.elapsed().as_secs_f64();
+            case!("500 episodes in one torrent: all are listed", listed);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let v = snap();
+            if let Some(s) = by(&v, "Big") {
+                let numbers: Vec<u32> = eps_of(&v, s.id).iter().filter_map(|e| e.number).collect();
+                case!("500 episodes in one torrent: numbered 1 to 500 in order", numbers == (1..=500).collect::<Vec<u32>>());
+                case!("500 episodes in one torrent: only the episodes kept ahead are selected", s.wanted <= v.settings.prefetch + 1);
+                lines.push(format!("INFO 500 episodes: listed after {took:.1} s, {} selected, {} bytes on disk", s.wanted, s.disk));
+                cmd(Cmd::RemoveSource(s.id));
+                let _ = until(&view, 30, |v| by(v, "Big").is_none()).await;
+            }
         }
         for id in locals {
             cmd(Cmd::Unwatch(id));
