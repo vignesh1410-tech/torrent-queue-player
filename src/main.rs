@@ -1595,6 +1595,7 @@ impl App {
                     _ => {}
                 }
                 send(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                self.backend.send(Cmd::Pip(true));
                 self.backend.send(Cmd::Note("Picture-in-picture. Ctrl+M brings the window back.".to_string()));
             }
             Some(m) => {
@@ -1604,6 +1605,7 @@ impl App {
                 if let Some(r) = vp.outer_rect {
                     self.settings.mini_pos = Some((r.min.x, r.min.y));
                 }
+                self.backend.send(Cmd::Pip(false));
                 send(egui::ViewportCommand::Decorations(true));
                 send(egui::ViewportCommand::MinInnerSize(vec2(900.0, 560.0)));
                 if let Some(size) = m.size {
@@ -2333,6 +2335,7 @@ impl App {
                     if let Some(r) = vp.outer_rect {
                         self.settings.mini_pos = Some((r.min.x, r.min.y));
                     }
+                    self.backend.send(Cmd::Pip(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(900.0, 560.0)));
                     self.on_top = m.on_top;

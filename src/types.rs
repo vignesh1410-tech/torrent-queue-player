@@ -914,6 +914,8 @@ pub enum Cmd {
     Bulk(BulkOp, Vec<EpId>),
     /// The video area changed size: a paused picture is drawn again.
     Redraw,
+    /// Picture-in-picture on or off: mpv's on-video controls shrink to a few buttons.
+    Pip(bool),
     /// Full new settings; backend persists and applies changes live to mpv.
     Settings(Settings),
     Quit,

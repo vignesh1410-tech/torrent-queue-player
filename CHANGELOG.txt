@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.10.2 (2026-12-16)
+
+- Simpler controls in picture-in-picture: play/pause, next episode and a button back to the full window. The volume bar and the other buttons are hidden, and the bars are smaller. The full window gets all controls back.
+
 1.10.1 (2026-12-16)
 
 - Fixed: picture-in-picture could not be resized. Windows does not size a window without a frame, so the app now does it: drag either end of the strip above the picture, or turn the mouse wheel over the strip. The picture keeps its shape and the bottom corner on the other side stays in place.

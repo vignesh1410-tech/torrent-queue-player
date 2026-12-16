@@ -398,6 +398,8 @@ struct Core {
     message: String,
     video_hwnd: Arc<AtomicIsize>,
     fullscreen: Arc<AtomicBool>,
+    /// Picture-in-picture is on: mpv shows the short set of controls.
+    pip: bool,
     /// Episodes whose download the user paused (keys).
     paused_eps: HashSet<String>,
     /// Episodes pulled into the download window by hand (keys).
@@ -616,6 +618,31 @@ fn later_watched(ids: &[usize], id: usize, watched: impl Fn(usize) -> bool) -> V
 /// down the playlist gets nothing until the window reaches its first episode.
 fn playlist_window<T: Clone>(order: &[T], start: usize, prefetch: usize, held: impl Fn(usize) -> bool) -> Vec<T> {
     order.iter().enumerate().skip(start).filter(|(i, _)| !held(*i)).take(prefetch + 1).map(|(_, e)| e.clone()).collect()
+}
+
+/// uosc options in picture-in-picture: play/pause, next episode and the way back, nothing else.
+const PIP_UOSC: [(&str, &str); 4] = [
+    ("controls", "play-pause,command:skip_next:script-message tqp next?Next episode (this one counts as watched),space,command:open_in_full:script-message tqp mini?Back to the full window (Ctrl+M)"),
+    ("controls_size", "30"),
+    ("timeline_size", "24"),
+    ("disable_elements", "volume"),
+];
+
+/// Value of a uosc option in the full window: the bundled uosc.conf, else uosc's default.
+fn uosc_full(conf: &str, key: &str) -> String {
+    conf.lines()
+        .find_map(|l| l.trim().strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+        .map(str::to_string)
+        .unwrap_or_else(|| uosc_default(key).to_string())
+}
+
+/// uosc's own default, for an option the bundled uosc.conf does not set.
+fn uosc_default(key: &str) -> &'static str {
+    match key {
+        "controls_size" => "32",
+        "timeline_size" => "40",
+        _ => "",
+    }
 }
 
 /// Self-test (TQP_SELFTEST=<folder>, only together with TQP_TEST_BG): drives the backend the way the
@@ -1191,6 +1218,7 @@ impl Core {
             message: String::new(),
             video_hwnd: shared.video_hwnd,
             fullscreen: shared.fullscreen,
+            pip: false,
             paused_eps: saved.paused_eps.into_iter().collect(),
             pinned: saved.pinned,
             force_finish: false,
@@ -3112,6 +3140,19 @@ impl Core {
         }
     }
 
+    /// uosc options for picture-in-picture (`on`) or the full window: a few large buttons and
+    /// no volume bar in the small window; the bundled uosc.conf otherwise.
+    fn pip_opts(&self, on: bool) -> Vec<(&'static str, String)> {
+        if on {
+            return PIP_UOSC.iter().map(|(k, v)| (*k, v.to_string())).collect();
+        }
+        let conf = std::fs::read_to_string(self.paths.resource_dir.join("mpv").join("portable_config").join("script-opts").join("uosc.conf")).unwrap_or_default();
+        PIP_UOSC
+            .iter()
+            .map(|(k, _)| (*k, uosc_full(&conf, k)))
+            .collect()
+    }
+
     fn mpv_send(&self, command: Value) {
         if let Some(tx) = &self.ipc {
             let _ = tx.send(json!({ "command": command }).to_string() + "\n");
@@ -3216,6 +3257,11 @@ impl Core {
             // plain text for uosc's subtitle search box (the path is a local stream URL)
             format!("--title={}", title.rsplit_once('.').map_or(title.as_str(), |(stem, _)| stem).replace('$', "$$")),
         ];
+        if self.pip {
+            for (k, v) in self.pip_opts(true) {
+                args.push(format!("--script-opts-append=uosc-{k}={v}"));
+            }
+        }
         if let Some(gpu) = self.adapter() {
             args.push("--gpu-api=d3d11".into());
             args.push(format!("--d3d11-adapter={gpu}"));
@@ -4280,6 +4326,15 @@ impl Core {
                 }
                 Cmd::Prev => self.prev(),
                 Cmd::Redraw => self.request_redraw(),
+                Cmd::Pip(on) => {
+                    if self.pip != on {
+                        self.pip = on;
+                        // uosc reads script-opts again when they change: its controls follow at once
+                        for (k, v) in self.pip_opts(on) {
+                            self.mpv_send(json!(["change-list", "script-opts", "append", format!("uosc-{k}={v}")]));
+                        }
+                    }
+                }
                 Cmd::DownloadNow(id) => {
                     if let Some(key) = self.key_of(id) {
                         self.paused_eps.remove(&key);
@@ -5027,6 +5082,20 @@ fn number_files(files: &mut [EpFile]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pip_controls_go_back_to_the_bundled_ones() {
+        let conf = "timeline_size=36\ncontrols=play-pause,gap,space\ncontrols_size=36\n";
+        assert_eq!(uosc_full(conf, "controls"), "play-pause,gap,space");
+        assert_eq!(uosc_full(conf, "controls_size"), "36");
+        assert_eq!(uosc_full(conf, "timeline_size"), "36");
+        // not in the file: uosc's default, and no element disabled
+        assert_eq!(uosc_full(conf, "disable_elements"), "");
+        // the small set never has the volume bar or the full set's extra buttons
+        let pip: std::collections::HashMap<_, _> = PIP_UOSC.iter().cloned().collect();
+        assert_eq!(pip["disable_elements"], "volume");
+        assert!(pip["controls"].contains("tqp mini") && !pip["controls"].contains("speed"));
+    }
+
     #[test]
     fn rewatch_puts_later_watched_back() {
         let ids = [10, 11, 12, 13, 14];
