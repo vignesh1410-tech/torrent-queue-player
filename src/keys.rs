@@ -174,6 +174,7 @@ fn plain(cmd: &str) -> String {
         ["prev"] => "Previous episode".into(),
         ["stop"] => "Stop".into(),
         ["on-top"] => "Keep the window on top".into(),
+        ["mini"] => "Picture-in-picture on or off".into(),
         ["sleep", "extend"] => "Sleep timer: add time".into(),
         _ => first.to_string(),
     }

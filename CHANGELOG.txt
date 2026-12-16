@@ -1,6 +1,12 @@
 Torrent Queue Player - changes
 ==============================
 
+1.10.0 (2026-12-16)
+
+- Picture-in-picture. The mini player (Ctrl+M) is now a window without a frame, above other windows, and starts in the bottom right corner of the screen. A thin strip above the picture moves the window (drag it), sizes the window (drag either end of the strip) and brings the full window back (double-click, or the button on the strip). Size and place are remembered.
+- Fixed: fullscreen from the mini player. Fullscreen now leaves picture-in-picture, and leaving fullscreen brings the full window back at its old size and place. Before, the window went back to the small window, still above other windows.
+- New buttons for picture-in-picture: in the header next to the playlist button, and on the video controls next to fullscreen.
+
 1.9.5 (2026-12-14)
 
 - Numpad keys (zoom, stretch and move the picture) work without a click on the video first. The shortcut editor takes numpad digits as numpad keys.

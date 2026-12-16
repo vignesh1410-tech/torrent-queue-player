@@ -818,7 +818,7 @@ impl Default for Settings {
             night_down_kbps: 0,
             night_up_kbps: 0,
             search_sites: Vec::new(),
-            mini_size: (480.0, 270.0),
+            mini_size: (480.0, 292.0),
             mini_pos: None,
             clip_dir: String::new(),
             multi_net: false,

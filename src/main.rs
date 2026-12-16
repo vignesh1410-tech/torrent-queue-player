@@ -219,6 +219,7 @@ fn main() -> eframe::Result {
                 countdown_idle: false,
                 on_top: false,
                 mini: None,
+                pip_click: false,
                 folded_shows: HashSet::new(),
                 confirm_history: false,
                 video_area: egui::Vec2::ZERO,
@@ -348,8 +349,18 @@ fn apply_colours(ctx: &egui::Context, light: bool, accent: &str) {
     });
 }
 
-/// What the window was like before the mini player.
+/// Height of the strip above the picture in picture-in-picture: the window is moved and sized with it.
+const PIP_STRIP: f32 = 22.0;
+
+/// Where a new picture-in-picture window goes: the bottom right corner of the screen, clear of the taskbar.
+fn pip_corner(monitor: egui::Vec2, size: egui::Vec2) -> egui::Pos2 {
+    egui::pos2((monitor.x - size.x - 24.0).max(0.0), (monitor.y - size.y - 72.0).max(0.0))
+}
+
+/// What the window was like before picture-in-picture.
 struct Mini {
+    /// Outer rectangle in physical pixels and maximised state, for fullscreen from picture-in-picture.
+    app: Option<([i32; 4], bool)>,
     size: Option<egui::Vec2>,
     pos: Option<egui::Pos2>,
     maximized: bool,
@@ -491,6 +502,8 @@ fn group_row(ui: &mut egui::Ui, v: &View, src: usize, season: Option<u32>, folde
 struct App {
     backend: backend::Backend,
     mini: Option<Mini>,
+    /// A picture-in-picture button was clicked this frame.
+    pip_click: bool,
     /// Lists and seasons folded in the playlist: (source id, season or WHOLE).
     folded_shows: HashSet<(usize, u32)>,
     confirm_history: bool,
@@ -1055,6 +1068,7 @@ enum Icon {
     Pause,
     ChevronDown,
     ChevronRight,
+    Pip,
 }
 
 /// Painted icon (1.5 px strokes), so it never depends on a font having the glyph.
@@ -1104,6 +1118,10 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, color: Color32) {
         Icon::ChevronRight => {
             p.line_segment([at(-2.0, -4.0), at(2.0, 0.0)], s);
             p.line_segment([at(2.0, 0.0), at(-2.0, 4.0)], s);
+        }
+        Icon::Pip => {
+            p.rect_stroke(egui::Rect::from_min_max(at(-7.5, -5.5), at(7.5, 5.5)), CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            p.rect_filled(egui::Rect::from_min_max(at(0.0, 0.0), at(5.5, 3.5)), CornerRadius::same(1), color);
         }
         Icon::Down | Icon::Up => {
             let d = if matches!(icon, Icon::Down) { 1.0 } else { -1.0 };
@@ -1514,11 +1532,11 @@ impl App {
         self.backend.send(c);
     }
 
-    /// Mini player: a small window with only the video, above other windows. The second call
-    /// brings the window back as it was.
+    /// Picture-in-picture: a small window without a frame, with only the video, above other
+    /// windows. The second call brings the window back as it was.
     fn toggle_mini(&mut self, ctx: &egui::Context) {
         if self.fullscreen {
-            self.backend.send(Cmd::Note("Leave fullscreen first. Then Ctrl+M opens the mini player.".to_string()));
+            self.backend.send(Cmd::Note("Leave fullscreen first. Then Ctrl+M opens picture-in-picture.".to_string()));
             return;
         }
         let vp = ctx.input(|i| i.viewport().clone());
@@ -1526,20 +1544,27 @@ impl App {
         match self.mini.take() {
             None => {
                 self.mini = Some(Mini {
+                    app: self.video.as_ref().map(|vw| vw.app_rect()),
                     size: vp.inner_rect.map(|r| r.size()),
                     pos: vp.outer_rect.map(|r| r.min),
                     maximized: vp.maximized.unwrap_or(false),
                     on_top: self.on_top,
                 });
                 send(egui::ViewportCommand::Maximized(false));
-                send(egui::ViewportCommand::MinInnerSize(vec2(240.0, 135.0)));
+                send(egui::ViewportCommand::Decorations(false));
+                send(egui::ViewportCommand::MinInnerSize(vec2(240.0, 135.0 + PIP_STRIP)));
                 let (w, h) = self.settings.mini_size;
-                send(egui::ViewportCommand::InnerSize(vec2(w.clamp(240.0, 1600.0), h.clamp(135.0, 900.0))));
-                if let Some((x, y)) = self.settings.mini_pos {
-                    send(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                let size = vec2(w.clamp(240.0, 1600.0), h.clamp(135.0 + PIP_STRIP, 900.0));
+                send(egui::ViewportCommand::InnerSize(size));
+                // the first time: the corner of the screen the window is on (only known for the main screen)
+                let on_main = |m: egui::Vec2| vp.outer_rect.is_some_and(|r| r.min.x >= -16.0 && r.min.y >= -16.0 && r.min.x < m.x && r.min.y < m.y);
+                match (self.settings.mini_pos, vp.monitor_size) {
+                    (Some((x, y)), _) => send(egui::ViewportCommand::OuterPosition(egui::pos2(x, y))),
+                    (None, Some(m)) if on_main(m) => send(egui::ViewportCommand::OuterPosition(pip_corner(m, size))),
+                    _ => {}
                 }
                 send(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-                self.backend.send(Cmd::Note("Mini player. Ctrl+M brings the window back.".to_string()));
+                self.backend.send(Cmd::Note("Picture-in-picture. Ctrl+M brings the window back.".to_string()));
             }
             Some(m) => {
                 if let Some(r) = vp.inner_rect {
@@ -1548,6 +1573,7 @@ impl App {
                 if let Some(r) = vp.outer_rect {
                     self.settings.mini_pos = Some((r.min.x, r.min.y));
                 }
+                send(egui::ViewportCommand::Decorations(true));
                 send(egui::ViewportCommand::MinInnerSize(vec2(900.0, 560.0)));
                 if let Some(size) = m.size {
                     send(egui::ViewportCommand::InnerSize(size));
@@ -1562,6 +1588,47 @@ impl App {
                 send(egui::ViewportCommand::WindowLevel(if m.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
             }
         }
+    }
+
+    /// The strip above the picture in picture-in-picture: a drag moves the window, a drag on
+    /// either end sizes it, a double-click or the button brings the full window back.
+    fn pip_strip(&mut self, ui: &mut egui::Ui, v: &View) {
+        let bar = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        let body = ui.interact(bar, egui::Id::unique("pip_move"), egui::Sense::click_and_drag());
+        if body.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if body.double_clicked() {
+            self.pip_click = true;
+        }
+        let grip = 16.0;
+        for (name, rect, dir, cursor) in [
+            ("pip_nw", egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + grip, bar.bottom())), egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe),
+            ("pip_ne", egui::Rect::from_min_max(egui::pos2(bar.right() - grip, bar.top()), bar.max), egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw),
+        ] {
+            let r = ui.interact(rect, egui::Id::unique(name), egui::Sense::drag()).on_hover_cursor(cursor);
+            if r.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+            // three dots mark the corner
+            let c = rect.center();
+            for d in [-3.0, 0.0, 3.0] {
+                ui.painter().circle_filled(egui::pos2(c.x + d, c.y), 1.0, TERT());
+            }
+        }
+        let back = egui::Rect::from_min_max(egui::pos2(bar.right() - grip - 26.0, bar.top()), egui::pos2(bar.right() - grip, bar.bottom()));
+        if ui.put(back, |ui: &mut egui::Ui| icon_button(ui, Icon::Pip, back.size(), true, true)).tip("Brings the full window back. Key: Ctrl+M.").clicked() {
+            self.pip_click = true;
+        }
+        let name = v.playing.and_then(|id| v.episodes.iter().find(|e| e.id == id)).map(|e| match types::ep_tag(e.season, e.number) {
+            Some(tag) => format!("{tag}  \u{00B7}  {}", e.name),
+            None => e.name.clone(),
+        });
+        let text = egui::Rect::from_min_max(egui::pos2(bar.left() + grip + 4.0, bar.top()), egui::pos2(back.left() - 4.0, bar.bottom()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.add(egui::Label::new(RichText::new(name.unwrap_or_else(|| APP_NAME.to_string())).small().color(MUTED())).truncate().selectable(false));
+        });
     }
 
     fn toggle_on_top(&mut self, ctx: &egui::Context) {
@@ -1647,6 +1714,12 @@ impl App {
                     .clicked()
                 {
                     self.settings.right_open = !self.settings.right_open;
+                }
+                if icon_button(ui, Icon::Pip, vec2(30.0, 30.0), false, true)
+                    .tip("Picture-in-picture: a small video window above other windows. Key: Ctrl+M.")
+                    .clicked()
+                {
+                    self.pip_click = true;
                 }
                 ui.add_space(6.0);
                 let stat = |ui: &mut egui::Ui, icon: Icon, text: String, color: Color32| {
@@ -2186,6 +2259,23 @@ impl App {
                 // a snapped window has a different "normal" rectangle: remember the real one
                 self.fs_before = self.video.as_ref().map(|vw| vw.app_rect());
                 self.fs_restore = None;
+                // from picture-in-picture: leave it, so that leaving fullscreen brings the full window back
+                if let Some(m) = self.mini.take() {
+                    let vp = ctx.input(|i| i.viewport().clone());
+                    if let Some(r) = vp.inner_rect {
+                        self.settings.mini_size = (r.width(), r.height());
+                    }
+                    if let Some(r) = vp.outer_rect {
+                        self.settings.mini_pos = Some((r.min.x, r.min.y));
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(900.0, 560.0)));
+                    self.on_top = m.on_top;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if m.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
+                    if m.app.is_some() {
+                        self.fs_before = m.app;
+                    }
+                }
             } else {
                 self.fs_restore = self.fs_before.take();
             }
@@ -4046,6 +4136,14 @@ impl eframe::App for App {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| self.jump_field(ui, &v));
                 });
         }
+        if self.mini.is_some() {
+            egui::Panel::top("pip")
+                .frame(egui::Frame::new().fill(BG()))
+                .resizable(false)
+                .exact_size(PIP_STRIP)
+                .show_separator_line(false)
+                .show(ui, |ui| self.pip_strip(ui, &v));
+        }
         if !self.fullscreen && self.mini.is_none() {
             egui::Panel::top("header")
                 .frame(egui::Frame::new().fill(BG()).inner_margin(Margin::symmetric(8, 0)))
@@ -4169,7 +4267,7 @@ impl eframe::App for App {
         if hit_top {
             self.toggle_on_top(&ctx);
         }
-        if hit_mini {
+        if hit_mini || std::mem::take(&mut self.pip_click) {
             self.toggle_mini(&ctx);
         }
         // a video that starts during the countdown cancels it (the view can still show the old one for a frame)
@@ -4285,6 +4383,15 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pip_starts_in_the_bottom_right_corner() {
+        let p = pip_corner(vec2(1920.0, 1080.0), vec2(480.0, 292.0));
+        assert_eq!((p.x, p.y), (1416.0, 716.0));
+        // a screen smaller than the window: never off the top left
+        let p = pip_corner(vec2(300.0, 200.0), vec2(480.0, 292.0));
+        assert_eq!((p.x, p.y), (0.0, 0.0));
+    }
 
     #[test]
     fn numpad_digits_get_their_own_names() {
