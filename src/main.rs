@@ -220,6 +220,7 @@ fn main() -> eframe::Result {
                 on_top: false,
                 mini: None,
                 pip_click: false,
+                pip_drag: None,
                 folded_shows: HashSet::new(),
                 confirm_history: false,
                 video_area: egui::Vec2::ZERO,
@@ -355,6 +356,18 @@ const PIP_STRIP: f32 = 22.0;
 /// Where a new picture-in-picture window goes: the bottom right corner of the screen, clear of the taskbar.
 fn pip_corner(monitor: egui::Vec2, size: egui::Vec2) -> egui::Pos2 {
     egui::pos2((monitor.x - size.x - 24.0).max(0.0), (monitor.y - size.y - 72.0).max(0.0))
+}
+
+/// New picture-in-picture rectangle (physical pixels) for a drag on one end of its strip.
+/// `left`: the left end was taken. The bottom corner on the other side stays put and the
+/// picture keeps its shape; the width follows the mouse.
+fn pip_resize(start: [i32; 4], dx: i32, left: bool, strip: i32, min_w: i32, max_w: i32) -> [i32; 4] {
+    let [x, y, w, h] = start;
+    let ratio = (h - strip).max(1) as f32 / w.max(1) as f32;
+    let nw = (if left { w - dx } else { w + dx }).clamp(min_w, max_w.max(min_w));
+    let nh = (nw as f32 * ratio).round() as i32 + strip;
+    let nx = if left { x + w - nw } else { x };
+    [nx, y + h - nh, nw, nh]
 }
 
 /// What the window was like before picture-in-picture.
@@ -504,6 +517,8 @@ struct App {
     mini: Option<Mini>,
     /// A picture-in-picture button was clicked this frame.
     pip_click: bool,
+    /// Picture-in-picture resize in progress: left end taken, mouse and window rectangle at the start.
+    pip_drag: Option<(bool, [i32; 2], [i32; 4])>,
     /// Lists and seasons folded in the playlist: (source id, season or WHOLE).
     folded_shows: HashSet<(usize, u32)>,
     confirm_history: bool,
@@ -763,6 +778,13 @@ mod video {
             }
         }
 
+        /// Moves and sizes the app window (physical pixels), without activating it.
+        pub fn set_app_rect(&self, r: [i32; 4]) {
+            unsafe {
+                SetWindowPos(self.parent, null_mut(), r[0], r[1], r[2], r[3], SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
+
         pub fn focus_app(&self) {
             unsafe {
                 SetFocus(self.parent);
@@ -780,6 +802,15 @@ mod video {
                 DestroyMenu(menu);
                 if id > 0 { Some(id as u32) } else { None }
             }
+        }
+    }
+
+    /// Mouse position on the screen in physical pixels.
+    pub fn cursor() -> [i32; 2] {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            [pt.x, pt.y]
         }
     }
 
@@ -1591,7 +1622,8 @@ impl App {
     }
 
     /// The strip above the picture in picture-in-picture: a drag moves the window, a drag on
-    /// either end sizes it, a double-click or the button brings the full window back.
+    /// either end or the mouse wheel sizes it, a double-click or the button brings the full
+    /// window back.
     fn pip_strip(&mut self, ui: &mut egui::Ui, v: &View) {
         let bar = ui.max_rect();
         let ctx = ui.ctx().clone();
@@ -1602,19 +1634,52 @@ impl App {
         if body.double_clicked() {
             self.pip_click = true;
         }
-        let grip = 16.0;
-        for (name, rect, dir, cursor) in [
-            ("pip_nw", egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + grip, bar.bottom())), egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe),
-            ("pip_ne", egui::Rect::from_min_max(egui::pos2(bar.right() - grip, bar.top()), bar.max), egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw),
+        // the window has no frame (Windows sizes only framed windows): the app sizes it itself
+        let grip = 26.0;
+        let ppp = ctx.pixels_per_point();
+        let strip = (PIP_STRIP * ppp).round() as i32;
+        let max_w = ctx.input(|i| i.viewport().monitor_size).map(|m| (m.x * ppp) as i32).unwrap_or(3840);
+        for (left, rect, cursor) in [
+            (true, egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + grip, bar.bottom())), egui::CursorIcon::ResizeNwSe),
+            (false, egui::Rect::from_min_max(egui::pos2(bar.right() - grip, bar.top()), bar.max), egui::CursorIcon::ResizeNeSw),
         ] {
-            let r = ui.interact(rect, egui::Id::unique(name), egui::Sense::drag()).on_hover_cursor(cursor);
+            let r = ui.interact(rect, egui::Id::unique(if left { "pip_nw" } else { "pip_ne" }), egui::Sense::drag()).on_hover_cursor(cursor);
             if r.drag_started() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                if let Some(vw) = &self.video {
+                    self.pip_drag = Some((left, video::cursor(), vw.app_rect().0));
+                }
             }
-            // three dots mark the corner
+            if r.dragged() {
+                if let (Some((l, c0, start)), Some(vw)) = (self.pip_drag, &self.video) {
+                    if l == left {
+                        let dx = video::cursor()[0] - c0[0];
+                        let want = pip_resize(start, dx, left, strip, (240.0 * ppp) as i32, max_w);
+                        if vw.app_rect().0 != want {
+                            vw.set_app_rect(want);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if r.drag_stopped() {
+                self.pip_drag = None;
+            }
+            // a corner mark: two short diagonal lines
             let c = rect.center();
-            for d in [-3.0, 0.0, 3.0] {
-                ui.painter().circle_filled(egui::pos2(c.x + d, c.y), 1.0, TERT());
+            let col = if r.hovered() || r.dragged() { TEXT() } else { TERT() };
+            let d = if left { -1.0 } else { 1.0 };
+            for k in [3.0, 6.0] {
+                ui.painter().line_segment([egui::pos2(c.x + d * (k - 4.0), c.y - 4.0), egui::pos2(c.x + d * 4.0, c.y + 4.0 - k)], Stroke::new(1.2, col));
+            }
+            r.on_hover_text("Drag to make the window bigger or smaller.");
+        }
+        // the mouse wheel over the strip sizes the window too
+        let wheel = if body.hovered() { ctx.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        if wheel != 0.0 && self.pip_drag.is_none() {
+            if let Some(vw) = &self.video {
+                let start = vw.app_rect().0;
+                let dx = (start[2] as f32 * wheel / 400.0).round() as i32;
+                vw.set_app_rect(pip_resize(start, dx, false, strip, (240.0 * ppp) as i32, max_w));
             }
         }
         let back = egui::Rect::from_min_max(egui::pos2(bar.right() - grip - 26.0, bar.top()), egui::pos2(bar.right() - grip, bar.bottom()));
@@ -4383,6 +4448,23 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pip_resize_keeps_the_shape_and_the_bottom_corner() {
+        // 480 x 270 picture plus a 22 px strip, at (1000, 600)
+        let start = [1000, 600, 480, 292];
+        // right end dragged 160 px right: wider, bottom left corner stays
+        let r = pip_resize(start, 160, false, 22, 240, 3840);
+        assert_eq!(r, [1000, 510, 640, 382]);
+        assert_eq!(r[1] + r[3], 600 + 292);
+        // left end dragged 160 px left: wider, bottom right corner stays
+        let r = pip_resize(start, -160, true, 22, 240, 3840);
+        assert_eq!(r, [840, 510, 640, 382]);
+        assert_eq!(r[0] + r[2], 1000 + 480);
+        // never smaller than the minimum
+        let r = pip_resize(start, -1000, false, 22, 240, 3840);
+        assert_eq!(r[2], 240);
+    }
 
     #[test]
     fn pip_starts_in_the_bottom_right_corner() {

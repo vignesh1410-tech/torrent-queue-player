@@ -48,7 +48,7 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Media keys (play/pause, next, previous, stop) and an XInput controller work while the window is in front.
 - Bookmarks, go to time, A-B repeat, screenshots, copy frame to clipboard.
 - Sleep timer: pause after a number of episodes or minutes. It pauses the video and does nothing else.
-- Picture-in-picture (Ctrl+M, or the button in the header and on the video): a small frameless video window above other windows, in the bottom right corner at first. Drag the strip to move it, drag an end of the strip to size it.
+- Picture-in-picture (Ctrl+M, or the button in the header and on the video): a small frameless video window above other windows, in the bottom right corner at first. Drag the strip to move it, drag an end of the strip or turn the mouse wheel over it to size it.
 - Clip export (Ctrl+K): saves the part between the A and B marks as an .mkv file.
 - Watch history: play time and finished episodes per day.
 

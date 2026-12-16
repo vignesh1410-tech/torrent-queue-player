@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.10.1 (2026-12-16)
+
+- Fixed: picture-in-picture could not be resized. Windows does not size a window without a frame, so the app now does it: drag either end of the strip above the picture, or turn the mouse wheel over the strip. The picture keeps its shape and the bottom corner on the other side stays in place.
+
 1.10.0 (2026-12-16)
 
 - Picture-in-picture. The mini player (Ctrl+M) is now a window without a frame, above other windows, and starts in the bottom right corner of the screen. A thin strip above the picture moves the window (drag it), sizes the window (drag either end of the strip) and brings the full window back (double-click, or the button on the strip). Size and place are remembered.
