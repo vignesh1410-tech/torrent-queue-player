@@ -1,6 +1,6 @@
 [package]
 name = "torrent-queue-player"
-version = "1.13.1"
+version = "1.13.2"
 edition = "2024"
 description = "Queue torrents, stream with mpv on the GPU, prefetch next episodes, auto-delete watched ones."
 

@@ -287,6 +287,8 @@ fn apply_theme(ctx: &egui::Context) {
         sp.scroll.floating_allocated_width = 8.0;
         sp.icon_width = 18.0;
         sp.combo_width = 150.0;
+        // hover and press transitions: 150 ms
+        st.animation_time = 0.15;
 
     });
     apply_colours(ctx, false, "");
@@ -342,7 +344,8 @@ fn apply_colours(ctx: &egui::Context, light: bool, accent: &str) {
         w.active.bg_stroke = Stroke::new(1.0, ACCENT());
         w.active.fg_stroke = Stroke::new(1.5, theme::pal().strong);
         w.active.corner_radius = r;
-        w.active.expansion = 0.0;
+        // pressed: the control sinks by a pixel
+        w.active.expansion = -1.0;
 
         w.open.bg_fill = WIDGET_HOVER();
         w.open.weak_bg_fill = WIDGET_HOVER();
@@ -1286,11 +1289,56 @@ fn choose_row(ui: &mut egui::Ui, f: &ChooseFile, on: bool) -> bool {
 }
 
 /// Main action button: solid accent when it can be used, a grey outline when it cannot.
-fn primary(text: impl Into<String>, enabled: bool) -> egui::Button<'static> {
-    if enabled {
-        egui::Button::new(RichText::new(text).color(ON_ACCENT())).fill(FILL())
-    } else {
-        egui::Button::new(RichText::new(text).color(TERT())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FAINT()))
+/// The main button of a place: accent fill. It answers the pointer: on hover the fill moves a
+/// step toward the text colour (150 ms), and while pressed it sinks a pixel.
+fn primary(text: impl Into<String>, enabled: bool) -> Primary {
+    Primary { text: text.into(), enabled, min: egui::Vec2::ZERO, big: false }
+}
+
+struct Primary {
+    text: String,
+    enabled: bool,
+    min: egui::Vec2,
+    big: bool,
+}
+
+impl Primary {
+    fn min_size(mut self, min: egui::Vec2) -> Self {
+        self.min = min;
+        self
+    }
+
+    /// Larger semibold label, for the one action of an empty screen.
+    fn big(mut self) -> Self {
+        self.big = true;
+        self
+    }
+}
+
+/// `a` moved toward `b` by `t` (0 to 1).
+fn mix_colour(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+impl egui::Widget for Primary {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let label = |c: Color32| if self.big { semibold(self.text.clone(), 15.0).color(c) } else { RichText::new(self.text.clone()).color(c) };
+        if !self.enabled {
+            return ui.add(egui::Button::new(label(TERT())).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, FAINT())).min_size(self.min));
+        }
+        // interaction is known from the last frame, so the fill can follow it
+        let id = ui.next_auto_id();
+        let last = ui.ctx().read_response(id);
+        let hot = last.as_ref().is_some_and(|r| r.hovered() && ui.is_enabled());
+        let down = last.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+        let t = ui.ctx().animate_bool_with_time(id.with("hover"), hot, 0.15);
+        let fill = if down { mix_colour(FILL(), theme::pal().well, 0.18) } else { mix_colour(FILL(), TEXT(), 0.14 * t) };
+        let resp = ui.add(egui::Button::new(label(ON_ACCENT())).fill(fill).min_size(self.min));
+        if resp.hovered() || down {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp
     }
 }
 
@@ -1377,6 +1425,37 @@ fn fold_all_row(ui: &mut egui::Ui, names: &[&str]) {
             }
         });
     });
+}
+
+/// One address in a well: what it is, the address in one line (cut with an ellipsis), and a Copy
+/// button that says "Copied" for a moment.
+fn link_card(ui: &mut egui::Ui, what: &str, link: &str, tip: &str) {
+    let copied_at = ui.scope_id().with(("copied", link));
+    egui::Frame::new().fill(WELL()).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let copy_w = 58.0;
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - copy_w).max(60.0));
+                ui.label(RichText::new(what).small().color(MUTED()));
+                ui.add(egui::Label::new(RichText::new(link).monospace().size(11.5).color(TEXT())).truncate()).on_hover_text(link);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let now = ui.input(|i| i.time);
+                let at: Option<f64> = ui.data(|d| d.get_temp(copied_at));
+                let fresh = at.is_some_and(|t| now - t < 1.5);
+                let text = if fresh { "Copied" } else { "Copy" };
+                if ui.add(egui::Button::new(RichText::new(text).small()).min_size(vec2(52.0, 26.0))).tip(tip).clicked() {
+                    ui.ctx().copy_text(link.to_string());
+                    ui.data_mut(|d| d.insert_temp(copied_at, now));
+                }
+                if fresh {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                }
+            });
+        });
+    });
+    ui.add_space(4.0);
 }
 
 /// A QR code for `text`, `side` points wide, dark modules on white (phone cameras need the contrast).
@@ -2049,15 +2128,13 @@ impl App {
                     }
                     ui.label(muted(info));
                     ui.add_space(8.0);
-                    let btn = egui::Button::new(semibold("Play", 15.0).color(ON_ACCENT())).fill(FILL()).min_size(vec2(200.0, 40.0));
-                    play = ui.add_enabled(can, btn).clicked();
+                    play = ui.add_enabled(can, primary("Play", can).big().min_size(vec2(200.0, 40.0))).clicked();
                 }
                 None => {
                     ui.label(semibold("Nothing in the playlist yet", 20.0));
                     ui.label(muted("Copy a magnet link, then press the button. One episode plays and the next ones download."));
                     ui.add_space(8.0);
-                    let btn = egui::Button::new(semibold("Paste from clipboard", 15.0).color(ON_ACCENT())).fill(FILL()).min_size(vec2(200.0, 40.0));
-                    paste = ui.add(btn).clicked();
+                    paste = ui.add(primary("Paste from clipboard", true).big().min_size(vec2(200.0, 40.0))).clicked();
                     ui.add_space(6.0);
                     open_file = ui.add(Link("Open a video file\u{2026}")).tip("Plays videos that are already on this computer. They are never deleted. Key: F3.").clicked();
                     ui.label(muted("Or drop video files or .torrent files on the window."));
@@ -3359,22 +3436,26 @@ impl App {
             if !v.phone_note.is_empty() {
                 ui.add(egui::Label::new(RichText::new(v.phone_note.as_str()).small().color(RED())).wrap());
             } else if !v.phone_url.is_empty() {
-                ui.add(egui::Label::new(muted("Scan with the phone camera (same Wi-Fi), then bookmark the page:")).wrap());
-                qr_code(ui, &v.phone_url, 180.0);
-                let link_row = |ui: &mut egui::Ui, link: &str, what: &str| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::Label::new(RichText::new(link).small().color(TEXT())).wrap());
-                        if ui.add(egui::Button::new(RichText::new("Copy").small()).frame(false)).tip(what).clicked() {
-                            ui.ctx().copy_text(link.to_string());
-                        }
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    qr_code(ui, &v.phone_url, 148.0);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(semibold("Scan with the phone", 13.5));
+                        ui.add(egui::Label::new(muted("Same Wi-Fi as this PC. Then bookmark the page or add it to the home screen.")).wrap());
                     });
-                };
+                });
+                ui.add_space(6.0);
                 if !v.phone_fixed.is_empty() {
-                    ui.add(egui::Label::new(muted("Fixed link: it never changes. The page switches to it by itself when the phone can use it (most Android phones from Android 12 on).")).wrap());
-                    link_row(ui, &v.phone_fixed, "Copies the fixed link.");
-                    ui.add(egui::Label::new(muted("With the PC's address, for phones that cannot use the name:")).wrap());
+                    link_card(
+                        ui,
+                        "Fixed link",
+                        &v.phone_fixed,
+                        "Never changes. The page switches to it by itself when the phone can use the name (most Android phones from Android 12 on).",
+                    );
                 }
-                link_row(ui, &v.phone_url, "Copies the link with the PC's address. It changes when the router gives the PC a new address.");
+                link_card(ui, "With this PC's address", &v.phone_url, "Works on every phone. It changes when the router gives the PC a new address.");
             }
         }
         ui.add_space(4.0);

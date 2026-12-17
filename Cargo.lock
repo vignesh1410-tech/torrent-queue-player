@@ -4759,7 +4759,7 @@ dependencies = [
 
 [[package]]
 name = "torrent-queue-player"
-version = "1.13.1"
+version = "1.13.2"
 dependencies = [
  "anyhow",
  "eframe",

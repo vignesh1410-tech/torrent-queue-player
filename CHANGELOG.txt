@@ -1,6 +1,11 @@
 Torrent Queue Player - changes
 ==============================
 
+1.13.2 (2026-12-18)
+
+- Watch on phone in Options is tidier: a larger QR code with one line beside it, and each link in one line with a Copy button that says "Copied".
+- The orange buttons (Play, Add, Apply and the others) now light up when the pointer is on them, and every button sinks a pixel while it is pressed. Hover changes take 150 ms.
+
 1.13.1 (2026-12-18)
 
 - New look for the phone page: the player on top with a big play button, the episode, where you stopped with a progress line, one main button, and the playlist with progress per episode. The page takes the accent colour picked in the app.
