@@ -220,6 +220,7 @@ fn main() -> eframe::Result {
                 on_top: false,
                 mini: None,
                 pip_click: false,
+                more_open: false,
                 pip_drag: None,
                 folded_shows: HashSet::new(),
                 confirm_history: false,
@@ -517,6 +518,8 @@ struct App {
     mini: Option<Mini>,
     /// A picture-in-picture button was clicked this frame.
     pip_click: bool,
+    /// "More settings" is unfolded in the options panel (folded at every start).
+    more_open: bool,
     /// Picture-in-picture resize in progress: left end taken, mouse and window rectangle at the start.
     pip_drag: Option<(bool, [i32; 2], [i32; 4])>,
     /// Lists and seasons folded in the playlist: (source id, season or WHOLE).
@@ -1271,9 +1274,11 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// Sections of the options panel and of the playlist panel, in display order.
-const LEFT_SECTIONS: &[&str] =
-    &["Enhancement", "Colour", "Audio", "Subtitles", "Playback", "Watching", "Uploading", "Downloads", "Networks", "History", "Appearance", "Keyboard shortcuts", "Windows", "About"];
-const RIGHT_SECTIONS: &[&str] = &["Add", "Search", "Speed limits", "Torrents", "Up next"];
+const LEFT_SECTIONS: &[&str] = &[
+    "Enhancement", "Colour", "Audio", "Subtitles", "Playback", "Watching", "Speed limits", "Search", "Uploading", "Downloads", "Networks", "History", "Appearance",
+    "Keyboard shortcuts", "Windows", "About",
+];
+const RIGHT_SECTIONS: &[&str] = &["Add", "Torrents", "Up next"];
 
 /// Section header with a chevron. A click folds or unfolds the section. Returns true when open.
 fn section_header(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -1799,7 +1804,7 @@ impl App {
                 stat(ui, Icon::Up, up, TERT());
                 stat(ui, Icon::Down, fmt_speed(v.down_bps), if v.down_bps > 1.0 { GREEN() } else { TERT() });
                 if !v.limit_set.is_empty() {
-                    ui.label(RichText::new(v.limit_set.as_str()).small().color(TERT())).tip("Speed limits follow the time of day. Change them in the playlist panel under Speed limits.");
+                    ui.label(RichText::new(v.limit_set.as_str()).small().color(TERT())).tip("Speed limits follow the time of day. Change them in Options, More settings, Speed limits.");
                     ui.add_space(8.0);
                 }
                 if let Some(free) = v.free {
@@ -2741,6 +2746,15 @@ impl App {
             it(9, "Copy file name", true),
             ]
         };
+        // only what can be done now: greyed entries are left out, and so are empty separators
+        let mut items: Vec<MenuItem> = items.into_iter().filter(|i| !matches!(i, MenuItem::Item(_, _, _, false))).collect();
+        items.dedup_by(|a, b| matches!((a, b), (MenuItem::Separator, MenuItem::Separator)));
+        while matches!(items.last(), Some(MenuItem::Separator)) {
+            items.pop();
+        }
+        while matches!(items.first(), Some(MenuItem::Separator)) {
+            items.remove(0);
+        }
         match vw.popup(&items)? {
             10 => Some(Cmd::Bulk(BulkOp::Remove, vec![id])),
             1 => Some(Cmd::Play(Some(id))),
@@ -3261,6 +3275,43 @@ impl App {
         }
     }
 
+    /// The few settings that change often. Everything else is under "More settings" and keeps
+    /// working with the values it has.
+    fn quick(&mut self, ui: &mut egui::Ui, v: &View) {
+        let s = &mut self.settings;
+        ui.add_space(4.0);
+        ui.label(RichText::new("Picture").small().color(TERT()));
+        let custom = !matches!(s.shader.as_str(), "auto" | "off");
+        let mut pick = if custom { "custom".to_string() } else { s.shader.clone() };
+        chips(ui, "q-pic", 3, &[("auto", "Auto"), ("off", "Off"), ("custom", "My choice")], &mut pick, if custom { None } else { Some(("custom", "Choose a preset under More settings, Enhancement.")) });
+        if pick != "custom" {
+            s.shader = pick;
+        }
+        let now = if s.shader == "auto" { format!("Auto picks the sharpening for each episode (now: {}).", v.applied_shader) } else if custom { format!("Preset: {}. Change it under More settings, Enhancement.", s.shader) } else { "Plain picture, no sharpening.".to_string() };
+        ui.add(egui::Label::new(muted(now)).wrap());
+        toggle_row(ui, &mut s.sub_visible, "Subtitles", "Shows or hides subtitles. Keys: Alt+H or V.");
+        toggle_row(ui, &mut s.autoplay, "Play the next episode", "Starts the next episode when one ends.");
+        toggle_row(ui, &mut s.autodelete, "Delete watched episodes", "Deletes each downloaded episode once it is watched, to free disk space. Local files are never deleted.");
+        toggle_row(ui, &mut s.light_mode, "Light mode", "Light panels with dark text. The video and the controls on it stay as they are.");
+        ui.add_space(4.0);
+        divider(ui);
+    }
+
+    /// Header of "More settings". Returns true while it is unfolded.
+    fn more_header(&mut self, ui: &mut egui::Ui) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::click());
+        let color = if resp.hovered() { TEXT() } else { MUTED() };
+        paint_icon(ui.painter(), egui::pos2(rect.left() + 6.0, rect.center().y), if self.more_open { Icon::ChevronDown } else { Icon::ChevronRight }, color);
+        ui.painter().text(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, "More settings", FontId::new(13.0, FontFamily::Proportional), color);
+        if resp
+            .tip("Every other setting: picture presets, colour, audio, speed limits, networks, shortcuts and more. They work in the background with the values they have.")
+            .clicked()
+        {
+            self.more_open = !self.more_open;
+        }
+        self.more_open
+    }
+
     fn picture(&mut self, ui: &mut egui::Ui, v: &View) {
         let stack_name = &mut self.stack_name;
         let s = &mut self.settings;
@@ -3643,6 +3694,10 @@ impl App {
             );
         });
 
+        section(ui, "Speed limits", |ui| self.downloads_bar(ui, v));
+        section(ui, "Search", |ui| self.search_box(ui));
+        let backend = &self.backend;
+        let s = &mut self.settings;
         section(ui, "Uploading", |ui| {
             toggle_row(
                 ui,
@@ -4049,6 +4104,7 @@ impl eframe::App for App {
                 }
                 "shortcuts" => {
                     self.settings.left_open = true;
+                    self.more_open = true;
                     self.settings.collapsed.retain(|t| t != "Keyboard shortcuts");
                     COLLAPSED.with(|c| c.borrow_mut().retain(|t| t != "Keyboard shortcuts"));
                 }
@@ -4250,9 +4306,12 @@ impl eframe::App for App {
                         egui::ScrollArea::vertical().id_salt("options_scroll").auto_shrink([false, false]).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             ui.add_space(8.0);
-                            fold_all_row(ui, LEFT_SECTIONS);
-                            self.picture(ui, &v);
-                            self.library(ui, &v);
+                            self.quick(ui, &v);
+                            if self.more_header(ui) {
+                                fold_all_row(ui, LEFT_SECTIONS);
+                                self.picture(ui, &v);
+                                self.library(ui, &v);
+                            }
                             ui.add_space(12.0);
                         });
                     });
@@ -4302,14 +4361,6 @@ impl eframe::App for App {
                                     self.send(Cmd::Add(input));
                                 }
                             }
-                        }
-                        divider(ui);
-                        if section_header(ui, "Search", |_| {}) {
-                            self.search_box(ui);
-                        }
-                        divider(ui);
-                        if section_header(ui, "Speed limits", |_| {}) {
-                            self.downloads_bar(ui, &v);
                         }
                         divider(ui);
                         if !v.sources.is_empty() {

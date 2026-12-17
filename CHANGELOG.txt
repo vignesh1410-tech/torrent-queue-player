@@ -1,6 +1,13 @@
 Torrent Queue Player - changes
 ==============================
 
+1.11.0 (2026-12-17)
+
+- Simpler options panel. It shows five settings: Picture (Auto, Off or your own preset), Subtitles, Play the next episode, Delete watched episodes and Light mode. Every other setting is under "More settings", folded at each start, and keeps working with the value it has.
+- Shorter right-click menu on the video: play/pause, next and previous episode, skip 85 s, subtitles, audio, picture (auto or plain), picture-in-picture, fullscreen and open. Everything else is under More. Every key works as before.
+- The right-click menu of a playlist row shows only what can be done to that episode now.
+- Search and Speed limits moved from the playlist panel to More settings. The playlist panel shows Add, Torrents and Up next.
+
 1.10.3 (2026-12-17)
 
 - Filler episodes can be played by hand: the play button, a double-click or "Play anyway (filler)" in the row menu. The episode downloads while it plays, and the playlist goes on in order after it. Filler you did not start stays out of the playlist and is never downloaded ahead.

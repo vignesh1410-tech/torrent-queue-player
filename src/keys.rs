@@ -207,7 +207,12 @@ impl Keys {
     }
 
     fn label(&self, cmd: &str) -> String {
-        self.bundled.iter().find(|l| l.cmd == cmd && l.menu.is_some()).and_then(|l| l.menu.clone()).unwrap_or_else(|| plain(cmd))
+        // "More > " only places an entry in the right-click menu: the shortcut list leaves it out
+        self.bundled
+            .iter()
+            .find(|l| l.cmd == cmd && l.menu.is_some())
+            .and_then(|l| l.menu.as_deref().map(|m| m.strip_prefix("More > ").unwrap_or(m).to_string()))
+            .unwrap_or_else(|| plain(cmd))
     }
 
     /// Every command with its keys: the bundled ones in file order, then commands only the user's file has.
@@ -438,12 +443,12 @@ mod tests {
         assert_eq!(parse_user(&k.user_text()), k.user);
         // the merged file: bundled F4 line is a menu entry without a key, the user's line comes last
         let merged = k.merged_text();
-        assert!(merged.contains("# script-message tqp stop #! Stop (the episode stays in the playlist)\n"));
+        assert!(merged.contains("# script-message tqp stop #! More > Stop (the episode stays in the playlist)\n"));
         assert!(merged.trim_end().ends_with("F4 script-message tqp next"));
         assert!(!merged.lines().any(|l| l.starts_with("F4 script-message tqp stop")));
         // a user key for a menu entry that had none shows in the menu
         k.bind("F9", "script-message tqp fps");
-        assert!(k.merged_text().contains("F9 script-message tqp fps #! Stats > FPS counter\n"));
+        assert!(k.merged_text().contains("F9 script-message tqp fps #! More > Stats > FPS counter\n"));
         // a user key on a bundled key: unbinding removes the user's line and the bundled one returns
         k.user.clear();
         k.bind("F4", "seek 10");
