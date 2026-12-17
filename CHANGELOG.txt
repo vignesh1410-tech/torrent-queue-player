@@ -1,6 +1,13 @@
 Torrent Queue Player - changes
 ==============================
 
+1.13.3 (2026-12-18)
+
+- Section headers in both panels are calmer: normal case instead of capitals, a little bolder, the full width clickable, with a soft fill under the pointer.
+- "Fold all" / "Open all" sits in the header line (More settings, Add) instead of on a line of its own with a lone arrow.
+- Drop-down lists and the small fold-outs (Equaliser, Sites, Skip intro and outro) use the same thin arrow as the headers.
+- Playlist rows fade their hover in and out and go a step darker while pressed. The line along the bottom of a row shows download progress in the colour of its state (blue downloading, orange streaming, grey paused), and for a started episode how far it was watched.
+
 1.13.2 (2026-12-18)
 
 - Watch on phone in Options is tidier: a larger QR code with one line beside it, and each link in one line with a Copy button that says "Copied".

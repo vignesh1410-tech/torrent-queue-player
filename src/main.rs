@@ -221,7 +221,7 @@ fn main() -> eframe::Result {
                 on_top: false,
                 mini: None,
                 pip_click: false,
-                more_open: false,
+                more_open: std::env::var_os("TQP_TEST_MORE").is_some(),
                 pip_drag: None,
                 folded_shows: HashSet::new(),
                 confirm_history: false,
@@ -1362,30 +1362,62 @@ const RIGHT_SECTIONS: &[&str] = &["Add", "Torrents", "Up next"];
 /// Section header with a chevron. A click folds or unfolds the section. Returns true when open.
 fn section_header(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut open = COLLAPSED.with(|c| !c.borrow().iter().any(|t| t == title));
-    ui.horizontal(|ui| {
-        let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 28.0), egui::Sense::click());
-        let color = if resp.hovered() { TEXT() } else { TERT() };
-        paint_icon(ui.painter(), egui::pos2(rect.left() + 6.0, rect.center().y), if open { Icon::ChevronDown } else { Icon::ChevronRight }, color);
-        ui.painter().text(
-            egui::pos2(rect.left() + 20.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            title.to_uppercase(),
-            FontId::new(12.0, FontFamily::Proportional),
-            color,
-        );
-        if resp.tip(if open { "Click to fold this section." } else { "Click to unfold this section." }).clicked() {
-            open = !open;
-            COLLAPSED.with(|c| {
-                let mut c = c.borrow_mut();
-                c.retain(|t| t != title);
-                if !open {
-                    c.push(title.to_string());
-                }
-            });
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), extra);
-    });
+    let (rect, resp) = header_row(ui, title, open, if open { "Click to fold this section." } else { "Click to unfold this section." });
+    if resp.clicked() {
+        open = !open;
+        COLLAPSED.with(|c| {
+            let mut c = c.borrow_mut();
+            c.retain(|t| t != title);
+            if !open {
+                c.push(title.to_string());
+            }
+        });
+    }
+    // counts and buttons at the right end, on top of the header
+    // a child that does not move the parent's cursor back up into the header
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+    extra(&mut child);
     open
+}
+
+/// The clickable line of a foldable header: chevron and title in sentence case, a soft fill under
+/// the pointer (fades in 150 ms, out 120 ms) and a darker one while pressed.
+fn header_row(ui: &mut egui::Ui, title: &str, open: bool, tip: &str) -> (egui::Rect, egui::Response) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let resp = resp.tip(tip);
+    let hot = resp.hovered();
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hover"), hot, if hot { 0.15 } else { 0.12 });
+    let p = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, CornerRadius::same(8), CARD_HI());
+    } else if t > 0.0 {
+        p.rect_filled(rect, CornerRadius::same(8), HOVER().gamma_multiply(t));
+    }
+    let color = if hot { TEXT() } else if open { theme::pal().strong.gamma_multiply(0.92) } else { MUTED() };
+    paint_icon(p, egui::pos2(rect.left() + 10.0, rect.center().y), if open { Icon::ChevronDown } else { Icon::ChevronRight }, if hot { TEXT() } else { TERT() });
+    p.text(egui::pos2(rect.left() + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, title, FontId::new(13.5, FontFamily::Name(SEMIBOLD.into())), color);
+    (rect, resp)
+}
+
+/// Arrow of the small fold-outs inside a section: the same thin chevron, turning as it opens.
+fn fold_chevron(ui: &mut egui::Ui, openness: f32, resp: &egui::Response) {
+    let c = resp.rect.center();
+    let color = ui.style().interact(resp).fg_stroke.color;
+    let s = Stroke::new(1.5, color);
+    let rot = egui::emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
+    let at = |x: f32, y: f32| c + rot * vec2(x, y);
+    ui.painter().line_segment([at(-2.0, -4.0), at(2.0, 0.0)], s);
+    ui.painter().line_segment([at(2.0, 0.0), at(-2.0, 4.0)], s);
+}
+
+/// Combo box arrow: the same thin chevron as the headers, in place of egui's filled triangle.
+fn combo_chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, open: bool) {
+    let c = rect.center();
+    let s = Stroke::new(1.5, visuals.fg_stroke.color);
+    let (a, b) = if open { (2.0, -2.0) } else { (-2.0, 2.0) };
+    let p = ui.painter();
+    p.line_segment([egui::pos2(c.x - 4.0, c.y + a), egui::pos2(c.x, c.y + b)], s);
+    p.line_segment([egui::pos2(c.x, c.y + b), egui::pos2(c.x + 4.0, c.y + a)], s);
 }
 
 /// Same, with extra controls at the right end of the header.
@@ -1409,22 +1441,18 @@ fn section_with(ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut egui::Ui
 }
 
 /// "Expand all" and "Collapse all" for one panel's sections.
-fn fold_all_row(ui: &mut egui::Ui, names: &[&str]) {
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let any_open = COLLAPSED.with(|c| names.iter().any(|n| !c.borrow().iter().any(|t| t == n)));
-            let (icon, tip) = if any_open { (Icon::ChevronDown, "Folds every section of this panel.") } else { (Icon::ChevronRight, "Unfolds every section of this panel.") };
-            if icon_button(ui, icon, vec2(24.0, 20.0), false, true).tip(tip).clicked() {
-                COLLAPSED.with(|c| {
-                    let mut c = c.borrow_mut();
-                    c.retain(|t| !names.contains(&t.as_str()));
-                    if any_open {
-                        c.extend(names.iter().map(|n| n.to_string()));
-                    }
-                });
+fn fold_all_button(ui: &mut egui::Ui, names: &[&str]) {
+    let any_open = COLLAPSED.with(|c| names.iter().any(|n| !c.borrow().iter().any(|t| t == n)));
+    let (text, tip) = if any_open { ("Fold all", "Folds every section of this panel.") } else { ("Open all", "Unfolds every section of this panel.") };
+    if ui.add(egui::Button::new(RichText::new(text).small().color(MUTED())).fill(Color32::TRANSPARENT).min_size(vec2(0.0, 24.0))).tip(tip).clicked() {
+        COLLAPSED.with(|c| {
+            let mut c = c.borrow_mut();
+            c.retain(|t| !names.contains(&t.as_str()));
+            if any_open {
+                c.extend(names.iter().map(|n| n.to_string()));
             }
         });
-    });
+    }
 }
 
 /// One address in a well: what it is, the address in one line (cut with an ellipsis), and a Copy
@@ -1611,7 +1639,7 @@ fn combo_row(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String, opt
     ui.horizontal(|ui| {
         label_cell(ui, label).tip(hint);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            egui::ComboBox::from_id_salt(label)
+            egui::ComboBox::from_id_salt(label).icon(combo_chevron)
                 .selected_text(value.as_str())
                 .width(ui.available_width().min(170.0))
                 .show_ui(ui, |ui| {
@@ -1631,7 +1659,7 @@ fn combo_named(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String, o
     ui.horizontal(|ui| {
         label_cell(ui, label).tip(hint);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            egui::ComboBox::from_id_salt(label)
+            egui::ComboBox::from_id_salt(label).icon(combo_chevron)
                 .selected_text(shown)
                 .width(ui.available_width().min(170.0))
                 .show_ui(ui, |ui| {
@@ -2404,7 +2432,7 @@ impl App {
                 }
                 if !others.is_empty() {
                     ui.add_space(6.0);
-                    egui::CollapsingHeader::new(muted(format!("Other files ({})", others.len()))).id_salt(("choose_other", c.id)).show(ui, |ui| {
+                    egui::CollapsingHeader::new(muted(format!("Other files ({})", others.len()))).icon(fold_chevron).id_salt(("choose_other", c.id)).show(ui, |ui| {
                         for f in &others {
                             let on = st.checked.contains(&f.file_id);
                             if choose_row(ui, f, on) {
@@ -2570,7 +2598,7 @@ impl App {
                 });
             });
             if sites.len() > 1 {
-                egui::ComboBox::from_id_salt("search_site").width(ui.available_width()).selected_text(sites[self.search_site].name.clone()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("search_site").icon(combo_chevron).width(ui.available_width()).selected_text(sites[self.search_site].name.clone()).show_ui(ui, |ui| {
                     for (i, site) in sites.iter().enumerate() {
                         ui.selectable_value(&mut self.search_site, i, site.name.as_str());
                     }
@@ -2586,7 +2614,7 @@ impl App {
             }
         }
         let new = &mut self.site_new;
-        egui::CollapsingHeader::new(muted(format!("Sites: {}", sites.len()))).id_salt("search_sites").show(ui, |ui| {
+        egui::CollapsingHeader::new(muted(format!("Sites: {}", sites.len()))).icon(fold_chevron).id_salt("search_sites").show(ui, |ui| {
             let mut remove = None;
             for (i, site) in sites.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -2943,12 +2971,18 @@ impl App {
         if mark == Some(true) {
             p.rect_filled(rect, CornerRadius::same(8), CARD_HI());
         }
+        // hover fades in 150 ms and out 120 ms; pressed rows go a step darker
+        let t = ui.ctx().animate_bool_with_time(resp.id.with("hover"), hot, if hot { 0.15 } else { 0.12 });
         if playing {
             p.rect_filled(rect, CornerRadius::same(8), ACCENT_TINT());
             let bar = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 12.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 12.0));
             p.rect_filled(bar, CornerRadius::same(2), ACCENT());
-        } else if hot && mark != Some(true) {
-            p.rect_filled(rect, CornerRadius::same(8), HOVER());
+        } else if mark != Some(true) {
+            if resp.is_pointer_button_down_on() {
+                p.rect_filled(rect, CornerRadius::same(8), CARD_HI());
+            } else if t > 0.0 {
+                p.rect_filled(rect, CornerRadius::same(8), HOVER().gamma_multiply(t));
+            }
         }
 
         // tick box while selecting or pointing; else the episode number, or a small check once watched
@@ -2973,15 +3007,25 @@ impl App {
             );
         }
 
-        // download progress along the bottom edge
-        if matches!(e.state, EpState::Downloading | EpState::Streaming | EpState::Paused) && e.progress > 0.0 {
+        // along the bottom edge: download progress in the colour of its state, else how far it was watched
+        let line_at = |share: f32, color: Color32| {
             let mut line = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 50.0, rect.bottom() - 3.0),
                 egui::pos2(rect.right() - 10.0, rect.bottom() - 1.0),
             );
             p.rect_filled(line, CornerRadius::same(1), WIDGET_HOVER());
-            line.set_width(line.width() * e.progress.clamp(0.0, 1.0));
-            p.rect_filled(line, CornerRadius::same(1), if e.state == EpState::Paused { TERT() } else { ACCENT() });
+            line.set_width(line.width() * share.clamp(0.0, 1.0));
+            p.rect_filled(line, CornerRadius::same(1), color);
+        };
+        if matches!(e.state, EpState::Downloading | EpState::Streaming | EpState::Paused) && e.progress > 0.0 {
+            let color = match e.state {
+                EpState::Paused => TERT(),
+                EpState::Downloading => BLUE(),
+                _ => ACCENT(),
+            };
+            line_at(e.progress, color);
+        } else if !playing && !dim && e.resume > 0.0 && e.dur > 0.0 {
+            line_at((e.resume / e.dur) as f32, ACCENT().gamma_multiply(0.85));
         }
 
         let inner = egui::Rect::from_min_max(
@@ -3328,7 +3372,7 @@ impl App {
                         (false, true) => "outro",
                         (false, false) => "off",
                     };
-                    egui::CollapsingHeader::new(muted(format!("Skip intro and outro: {state}")))
+                    egui::CollapsingHeader::new(muted(format!("Skip intro and outro: {state}"))).icon(fold_chevron)
                         .id_salt("skips")
                         .open(open_skips.then_some(true))
                         .show(ui, |ui| {
@@ -3464,15 +3508,18 @@ impl App {
 
     /// Header of "More settings". Returns true while it is unfolded.
     fn more_header(&mut self, ui: &mut egui::Ui) -> bool {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::click());
-        let color = if resp.hovered() { TEXT() } else { MUTED() };
-        paint_icon(ui.painter(), egui::pos2(rect.left() + 6.0, rect.center().y), if self.more_open { Icon::ChevronDown } else { Icon::ChevronRight }, color);
-        ui.painter().text(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, "More settings", FontId::new(13.0, FontFamily::Proportional), color);
-        if resp
-            .tip("Every other setting: picture presets, colour, audio, speed limits, networks, shortcuts and more. They work in the background with the values they have.")
-            .clicked()
-        {
+        let (rect, resp) = header_row(
+            ui,
+            "More settings",
+            self.more_open,
+            "Every other setting: picture presets, colour, audio, speed limits, networks, shortcuts and more. They work in the background with the values they have.",
+        );
+        if resp.clicked() {
             self.more_open = !self.more_open;
+        }
+        if self.more_open {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+            fold_all_button(&mut child, LEFT_SECTIONS);
         }
         self.more_open
     }
@@ -3659,7 +3706,7 @@ impl App {
                 s.eq = vec![0; 10];
             }
             let name = types::EQ_PRESETS.iter().find(|p| p.1[..] == s.eq[..]).map(|p| p.0).unwrap_or("custom");
-            egui::CollapsingHeader::new(RichText::new(format!("Equaliser: {}", name.to_lowercase())).color(MUTED())).id_salt("eq").show(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new(format!("Equaliser: {}", name.to_lowercase())).color(MUTED())).icon(fold_chevron).id_salt("eq").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (label, gains) in types::EQ_PRESETS {
                         if ui.add(egui::Button::new(RichText::new(*label).small())).tip("Sets all ten bands to this preset.").clicked() {
@@ -4127,7 +4174,7 @@ impl App {
         let mut changed = false;
         ui.horizontal(|ui| {
             let shown = self.key_profile.clone();
-            egui::ComboBox::from_id_salt("key_profile").selected_text(shown).width(120.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("key_profile").icon(combo_chevron).selected_text(shown).width(120.0).show_ui(ui, |ui| {
                 for p in keys::PROFILES {
                     ui.selectable_value(&mut self.key_profile, p.to_string(), *p);
                 }
@@ -4473,7 +4520,6 @@ impl eframe::App for App {
                             ui.add_space(8.0);
                             self.quick(ui, &v);
                             if self.more_header(ui) {
-                                fold_all_row(ui, LEFT_SECTIONS);
                                 self.picture(ui, &v);
                                 self.library(ui, &v);
                             }
@@ -4503,12 +4549,11 @@ impl eframe::App for App {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         ui.add_space(8.0);
-                        fold_all_row(ui, RIGHT_SECTIONS);
-                        if section_header(ui, "Add", |_| {}) {
+                        if section_header(ui, "Add", |ui| fold_all_button(ui, RIGHT_SECTIONS)) {
                             self.add_box(ui);
                             if !v.recent.is_empty() {
                                 let mut pick = None;
-                                egui::ComboBox::from_id_salt("recent")
+                                egui::ComboBox::from_id_salt("recent").icon(combo_chevron)
                                     .selected_text(muted("Recent"))
                                     .width(ui.available_width())
                                     .show_ui(ui, |ui| {
