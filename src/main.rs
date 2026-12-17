@@ -630,13 +630,13 @@ struct ChooseUi {
 mod video {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject};
+    use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetMonitorInfoW, GetStockObject, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GW_CHILD, GWL_STYLE,
         GetCursorPos, GetWindow, GetWindowRect, GetWindowLongPtrW, HMENU, IsZoomed, SW_MAXIMIZE, SWP_NOZORDER, HWND_TOP, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
         MF_STRING, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WNDCLASSW, WindowFromPoint, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        SetWindowPos, ShowWindow, SW_RESTORE, SWP_FRAMECHANGED, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WNDCLASSW, WindowFromPoint, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -781,6 +781,30 @@ mod video {
             }
         }
 
+        /// Fullscreen by hand: the app window covers its screen, one pixel taller than the screen.
+        /// A window exactly the size of the screen lets Windows and the graphics driver show the
+        /// app's own surface directly and skip the video window inside it: black picture, sound on.
+        /// Returns true when the window had to move.
+        pub fn fill_monitor(&self) -> bool {
+            unsafe {
+                if IsZoomed(self.parent) != 0 {
+                    ShowWindow(self.parent, SW_RESTORE);
+                }
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(MonitorFromWindow(self.parent, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+                    return false;
+                }
+                let m = mi.rcMonitor;
+                let want = fullscreen_rect([m.left, m.top, m.right - m.left, m.bottom - m.top]);
+                if self.app_rect().0 == want {
+                    return false;
+                }
+                SetWindowPos(self.parent, HWND_TOP, want[0], want[1], want[2], want[3], SWP_FRAMECHANGED);
+                true
+            }
+        }
+
         /// Moves and sizes the app window (physical pixels), without activating it.
         pub fn set_app_rect(&self, r: [i32; 4]) {
             unsafe {
@@ -806,6 +830,12 @@ mod video {
                 if id > 0 { Some(id as u32) } else { None }
             }
         }
+    }
+
+    /// The window rectangle for fullscreen on a screen (x, y, w, h): one pixel taller, the extra
+    /// row below the screen.
+    pub fn fullscreen_rect(monitor: [i32; 4]) -> [i32; 4] {
+        [monitor[0], monitor[1], monitor[2], monitor[3] + 1]
     }
 
     /// Mouse position on the screen in physical pixels.
@@ -2352,7 +2382,13 @@ impl App {
             } else {
                 self.fs_restore = self.fs_before.take();
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            // borderless window over the whole screen, sized by hand (see VideoWindow::fill_monitor)
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!on));
+            if on {
+                if let Some(vw) = &self.video {
+                    vw.fill_monitor();
+                }
+            }
         }
     }
 
@@ -4453,6 +4489,12 @@ impl eframe::App for App {
                 self.fs_restore = None;
             }
         }
+        // in fullscreen: the frame goes away a frame later, so the window is put over the screen again until it stays
+        if self.fullscreen && self.fs_at.is_some() && !test_bg() {
+            if let Some(vw) = &self.video {
+                vw.fill_monitor();
+            }
+        }
         // after a fullscreen change the window settles over a few frames: keep following it
         if let Some(t) = self.fs_at {
             if t.elapsed() < Duration::from_millis(1200) {
@@ -4519,6 +4561,13 @@ mod tests {
         // never smaller than the minimum
         let r = pip_resize(start, -1000, false, 22, 240, 3840);
         assert_eq!(r[2], 240);
+    }
+
+    #[test]
+    fn fullscreen_is_one_pixel_taller_than_the_screen() {
+        // never exactly the screen: that size lets the driver skip the video window (black picture)
+        assert_eq!(video::fullscreen_rect([0, 0, 1920, 1080]), [0, 0, 1920, 1081]);
+        assert_eq!(video::fullscreen_rect([-1920, 0, 1920, 1080]), [-1920, 0, 1920, 1081]);
     }
 
     #[test]

@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.11.1 (2026-12-17)
+
+- Fixed: fullscreen could show a black picture while the sound played, until fullscreen was toggled a few times. A window exactly the size of the screen lets Windows and the graphics driver show the app's own surface directly and leave out the video inside it. Fullscreen is now a borderless window one pixel taller than the screen, which keeps the video in view. Leaving fullscreen puts the window back as it was, maximised or not.
+
 1.11.0 (2026-12-17)
 
 - Simpler options panel. It shows five settings: Picture (Auto, Off or your own preset), Subtitles, Play the next episode, Delete watched episodes and Light mode. Every other setting is under "More settings", folded at each start, and keeps working with the value it has.
