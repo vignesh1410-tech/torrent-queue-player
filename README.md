@@ -18,15 +18,16 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - A torrent behind another one waits for its turn and downloads nothing until playback reaches it, so a torrent larger than the free space can be queued.
 - Season-aware: reads S02E05 and Season folders, labels episodes S2 E1, per-season selection in the Add dialog, specials kept apart, filler as `S2:5-7`.
 - Deletes an episode once you have watched 90 % of it (adjustable, can be turned off). One watched episode is kept for uploading to other peers.
-- Filler episodes: type the numbers to leave out, or fetch the list for a show from a filler list site with one click.
+- Filler episodes: type the numbers to leave out, or fetch the list for a show from a filler list site with one click. A filler episode still plays when you start it by hand, and the playlist goes on in order after it.
 - Stops downloading when free space drops under a limit (default 5 GB).
 - Emptied files of watched episodes are hidden in the download folder, so it shows only episodes that hold data.
 - Playlist headings per show with watched count, time left and a progress line.
 - Continues where you left off after a restart.
+- Any episode can be started at any time, also while another one plays. Starting an earlier episode puts the watched ones after it back in the playlist, so playback continues in order from there.
 - A card with the next episode shows 10 s before the end, with Play now and Cancel.
 - Disk use per torrent and in total.
 - Download everything per torrent, with optional hours (for example 01:00 to 07:00). Day and night speed limits.
-- Incoming port status. Search box for sites you enter yourself; none are bundled.
+- Incoming port status. Search box for sites you enter yourself; none are bundled (Options, More settings, Search).
 - Optional: spread peer connections over several network adapters (Wi-Fi, Ethernet, phone hotspot), with a daily allowance for metered ones.
 
 **Picture**
@@ -43,14 +44,21 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - English audio and subtitles by default. A track you pick by hand stays picked for the following episodes.
 - Online subtitle search, subtitle style, second subtitle line.
 - Sound enhancers (loudness normaliser, night mode, voice boost), 10-band equaliser.
-- Keyboard layout follows PotPlayer. Options, Keyboard shortcuts lists every action with its keys; Add key waits for the next key press. Changes are saved in `data\input.conf`; the PotPlayer layout puts everything back. An mpv default layout is included.
-- Light mode and accent colour in Options, Appearance. Text keeps a contrast of 4.5:1 or more.
+- Keyboard layout follows PotPlayer. Options, More settings, Keyboard shortcuts lists every action with its keys; Add key waits for the next key press. Changes are saved in `data\input.conf`; the PotPlayer layout puts everything back. An mpv default layout is included.
+- Light mode in Options; accent colour in Options, More settings, Appearance. Text keeps a contrast of 4.5:1 or more.
 - Media keys (play/pause, next, previous, stop) and an XInput controller work while the window is in front.
+- Playback pauses when the laptop lid closes, the screen turns off or Windows goes to sleep. The app only listens to these Windows notices.
 - Bookmarks, go to time, A-B repeat, screenshots, copy frame to clipboard.
 - Sleep timer: pause after a number of episodes or minutes. It pauses the video and does nothing else.
-- Picture-in-picture (Ctrl+M, or the button in the header and on the video): a small frameless video window above other windows, in the bottom right corner at first. Drag the strip to move it, drag an end of the strip or turn the mouse wheel over it to size it.
+- Picture-in-picture (Ctrl+M, or the button in the header and on the video): a small frameless video window above other windows, in the bottom right corner at first, with only play/pause, next episode and a button back to the full window. Drag the strip above the picture to move it; drag an end of the strip or turn the mouse wheel over it to size it.
 - Clip export (Ctrl+K): saves the part between the A and B marks as an .mkv file.
 - Watch history: play time and finished episodes per day.
+
+**Simple by default**
+
+- The options panel shows five settings: Picture (Auto, Off or your own preset), Subtitles, Play the next episode, Delete watched episodes and Light mode. Everything else is under More settings, folded at each start, and keeps working with the values it has.
+- The right-click menu on the video holds the common actions (play/pause, next and previous episode, skip 85 s, subtitles, audio, picture, picture-in-picture, fullscreen, open). The rest is under More. Every key works as before.
+- The right-click menu of a playlist row shows only what can be done to that episode now.
 
 The app never shuts down the computer or puts it to sleep.
 
@@ -58,7 +66,7 @@ The app never shuts down the computer or puts it to sleep.
 
 Get the zip from the [Releases](../../releases) page, unpack it anywhere, and run `TorrentQueuePlayer.exe`. There is no installer. Settings, the playlist and downloads stay inside the app folder (`data\` and `downloads\`), so the folder can be moved or copied as a whole.
 
-The app checks this repository for a newer release and installs it on a click; the zip is verified against its SHA-256 first. Settings and downloads are not touched. The check at start can be switched off in Options, About.
+The app checks this repository for a newer release and installs it on a click; the zip is verified against its SHA-256 first. Settings and downloads are not touched. The check at start can be switched off in Options, More settings, About.
 
 Requirements: Windows 10 or 11, 64-bit. A dedicated GPU is needed for the heavier presets; Off and Fast run on integrated graphics.
 
@@ -110,6 +118,12 @@ Run the tests with `cargo test`.
 | `src\stream.rs` | Local HTTP range server that feeds mpv from a torrent while it downloads |
 | `src\net.rs` | SOCKS5 proxy inside the app for the several-networks option |
 | `src\types.rs` | Settings, commands, view types |
+| `src\keys.rs` | Keyboard shortcuts: the bundled layout and the user's changes |
+| `src\pad.rs` | Media keys and game controller |
+| `src\power.rs` | Pause on lid close, screen off or sleep (listens to Windows power notices) |
+| `src\update.rs` | Updater: latest release from this repository, SHA-256 check, file swap |
+| `src\upnp.rs` | Reports whether the router took the port forward |
+| `src\theme.rs` | Dark and light colours, accent colour |
 | `assets\portable_config\` | mpv configuration: key bindings, uosc options |
 | `fetch-deps.ps1` | Downloads the pinned third-party parts |
 | `package.ps1` | Assembles the portable folder |
@@ -117,6 +131,7 @@ Run the tests with `cargo test`.
 ## How it works
 
 - mpv runs as a child process and draws into a child window of the app (`--wid`). The app controls it through mpv's JSON IPC pipe.
+- Fullscreen is a borderless app window one pixel taller than the screen. A window exactly the size of the screen lets Windows and the graphics driver present the app's own surface directly and leave out the mpv child window, which shows as a black picture.
 - For an episode that is still downloading, mpv reads from a local HTTP server inside the app. The server reads from librqbit's file stream, which fetches the pieces mpv asks for first.
 - A watched file is not removed from disk while the torrent is active. Its middle is turned into a sparse hole, and the first and last pieces stay, because neighbouring episodes share those pieces.
 
