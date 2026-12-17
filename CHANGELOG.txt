@@ -1,6 +1,12 @@
 Torrent Queue Player - changes
 ==============================
 
+1.13.1 (2026-12-18)
+
+- New look for the phone page: the player on top with a big play button, the episode, where you stopped with a progress line, one main button, and the playlist with progress per episode. The page takes the accent colour picked in the app.
+- Player controls: tap to show or hide them, double tap left or right to go back or forward 10 seconds, play and pause in the middle, a seek bar, next episode and full screen.
+- A chip at the top says when the page runs on the fixed link.
+
 1.13.0 (2026-12-17)
 
 - The phone plays in its browser now, with its own controls (play, back and forward 10 seconds, a seek bar, next episode, full screen). mpv converts the episode on the fly to a format phone browsers play (H.264 and AAC, up to 720p, subtitles drawn in), so files with AC3 sound play on the phone too.

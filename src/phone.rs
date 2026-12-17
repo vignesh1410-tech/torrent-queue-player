@@ -386,91 +386,187 @@ pub fn page(v: &View, token: &str, durs: &HashMap<EpId, f64>) -> String {
     });
     // inside <script>: "<" is escaped so that no text can end the block
     let data = data.to_string().replace('<', "\\u003c");
+    // the accent the user picked in the app, made light enough for the dark page
+    let pal = crate::theme::palette(false, crate::theme::parse_hex(&v.settings.accent));
+    let hex = |c: [u8; 4]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    let (acc, on_acc) = (hex(pal.accent.to_array()), hex(pal.on_accent.to_array()));
     format!(
-        "<!doctype html><html lang=en><head><meta charset=utf-8>\
+        "<!doctype html><html lang=en style=\"--acc:{acc};--on-acc:{on_acc}\"><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
-         <meta name=theme-color content=\"#141417\"><title>Torrent Queue Player</title><style>{CSS}</style></head><body>{BODY}\
+         <meta name=theme-color content=\"#0b0c10\"><meta name=color-scheme content=dark>\
+         <title>Torrent Queue Player</title><style>{CSS}</style></head><body>{ICONS}{BODY}\
          <script type=application/json id=data>{data}</script><script>{JS}</script></body></html>"
     )
 }
 
-const BODY: &str = r#"<div id=stage><video id=v playsinline preload=none></video>
-<div id=cover><div class=tag id=clabel></div><h2 id=cname>Nothing to watch</h2><p class=muted id=cwhere>Add episodes on the PC.</p>
-<button class=big id=cgo hidden>Continue</button></div>
-<div id=wait hidden>Starting&hellip;</div>
-<div id=bar hidden><button id=bplay>&#10074;&#10074;</button><button id=bback>-10</button>
-<input id=seek type=range min=0 max=1 step=1 value=0><span id=time>0:00</span><button id=bfwd>+10</button>
-<button id=bnext title="Watched, next episode">&#9197;</button><button id=bfull title="Full screen">&#9974;</button></div></div>
-<p id=msg class=muted></p>
-<div class=row><a id=done href=#>Watched, next one</a><a id=vlc href=#>Open in VLC</a></div>
-<p id=fixed class=muted></p>
-<h3>Playlist</h3><ul id=list></ul>
-<p class=muted>The PC stops when the phone plays, and the phone's place is saved on the PC every few seconds: back on the PC, the episode goes on from there.</p>"#;
+/// Icons drawn once and used by reference.
+const ICONS: &str = r##"<svg width=0 height=0 style="position:absolute" aria-hidden=true>
+<symbol id=i-play viewBox="0 0 24 24"><path d="M8 5.2v13.6c0 .8.9 1.3 1.6.8l10.3-6.8a1 1 0 0 0 0-1.6L9.6 4.4C8.9 3.9 8 4.4 8 5.2z"/></symbol>
+<symbol id=i-pause viewBox="0 0 24 24"><rect x=6 y=4.5 width=4 height=15 rx=1.2 /><rect x=14 y=4.5 width=4 height=15 rx=1.2 /></symbol>
+<symbol id=i-back viewBox="0 0 24 24"><path d="M12 4.5V2L7.5 5.5 12 9V6.5a6.5 6.5 0 1 1-6.5 6.5h-2A8.5 8.5 0 1 0 12 4.5z"/></symbol>
+<symbol id=i-fwd viewBox="0 0 24 24"><path d="M12 4.5V2l4.5 3.5L12 9V6.5a6.5 6.5 0 1 0 6.5 6.5h2A8.5 8.5 0 1 1 12 4.5z"/></symbol>
+<symbol id=i-next viewBox="0 0 24 24"><path d="M6 6.4v11.2c0 .8.9 1.2 1.5.8l8-5.6a1 1 0 0 0 0-1.6l-8-5.6C6.9 5.2 6 5.6 6 6.4zM17 5.5h2v13h-2z"/></symbol>
+<symbol id=i-full viewBox="0 0 24 24"><path d="M4 9V4h5v2H6v3zm11-5h5v5h-2V6h-3zM6 15v3h3v2H4v-5zm12 0h2v5h-5v-2h3z"/></symbol>
+<symbol id=i-unfull viewBox="0 0 24 24"><path d="M9 4v5H4V7h3V4zm6 0h2v3h3v2h-5zM4 15h5v5H7v-3H4zm11 0h5v2h-3v3h-2z"/></symbol>
+<symbol id=i-check viewBox="0 0 24 24"><path d="M9.5 16.2 5.3 12l-1.4 1.4 5.6 5.6 12-12-1.4-1.4z"/></symbol>
+<symbol id=i-out viewBox="0 0 24 24"><path d="M14 4h6v6h-2V7.4l-7.3 7.3-1.4-1.4L16.6 6H14zM5 6h6v2H6v10h10v-5h2v7H4V6z"/></symbol>
+</svg>"##;
 
-const CSS: &str = "[hidden]{display:none!important}body{font:16px system-ui,sans-serif;background:#141417;color:#e8e8ea;margin:0;padding:12px}\
-h2{font-size:18px;margin:4px 0;word-break:break-word}\
-h3{font-size:13px;color:#9a9aa2;text-transform:uppercase;letter-spacing:1px;margin:22px 0 6px}\
-#stage{position:relative;background:#000;border-radius:12px;overflow:hidden;min-height:190px}\
-#stage:fullscreen{border-radius:0}video{display:block;width:100%;max-height:100vh;background:#000}\
-#cover{position:absolute;inset:0;padding:16px;background:#1f1f24;display:flex;flex-direction:column;justify-content:center}\
-#wait{position:absolute;top:10px;left:12px;color:#fff;background:#0008;padding:4px 10px;border-radius:8px;font-size:14px}\
-#bar{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:6px;padding:8px;background:linear-gradient(#0000,#000c);transition:opacity .3s}\
-#bar.off{opacity:0;pointer-events:none}#bar button{background:#ffffff22;color:#fff;border:0;border-radius:8px;height:36px;min-width:40px;font-size:14px}\
-#seek{flex:1;min-width:40px;accent-color:#ff8a1f}#time{color:#fff;font-size:12px;white-space:nowrap}\
-.tag{color:#ff9a3c;font-weight:600}.muted{color:#9a9aa2;font-size:14px}\
-.big{width:100%;padding:15px;font-size:17px;border:0;border-radius:12px;background:#ff8a1f;color:#111;font-weight:600;margin-top:8px}\
-.row{display:flex;justify-content:space-between;margin:10px 2px}a{color:#ffb066}\
-ul{list-style:none;padding:0;margin:0}li{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid #26262c}\
-li button{width:42px;height:42px;border-radius:21px;border:0;background:#2a2a31;color:#e8e8ea;font-size:15px;flex:none}\
-li span{display:flex;flex-direction:column;word-break:break-word}li small{color:#9a9aa2}li.gone{opacity:.45}li.cur button{background:#ff8a1f;color:#111}";
+const BODY: &str = r##"<header class=top><span class=mark>Torrent Queue Player</span><span class=chip id=fixed hidden></span></header>
+<main>
+<section class=player aria-label="Player">
+<div id=stage>
+<video id=v playsinline preload=none></video>
+<button id=cbig class=bigplay aria-label="Play" hidden><svg><use href="#i-play"/></svg></button>
+<div id=wait class=spin hidden role=status aria-label="Starting"></div>
+<div id=bar hidden>
+<div class=mid><button id=bback class=ib aria-label="Back 10 seconds"><svg><use href="#i-back"/></svg><i>10</i></button>
+<button id=bplay class="ib lg" aria-label="Pause"><svg><use id=uplay href="#i-pause"/></svg></button>
+<button id=bfwd class=ib aria-label="Forward 10 seconds"><svg><use href="#i-fwd"/></svg><i>10</i></button></div>
+<div class=low><span id=time class=num>0:00</span><input id=seek type=range min=0 max=1 step=1 value=0 aria-label="Position">
+<span id=total class=num></span><button id=bnext class=ib aria-label="Watched, next episode"><svg><use href="#i-next"/></svg></button>
+<button id=bfull class=ib aria-label="Full screen"><svg><use id=ufull href="#i-full"/></svg></button></div>
+</div>
+</div>
+<div class=now>
+<p class=tag id=clabel></p>
+<h1 id=cname>Nothing to watch yet</h1>
+<p class=meta id=cwhere>Add episodes on the PC, then pull down to refresh.</p>
+<div class=prog id=cprog hidden><span id=cbarfill></span></div>
+<button class="btn primary" id=cgo hidden><svg><use href="#i-play"/></svg><span id=cgotext>Play</span></button>
+<p id=msg class=meta role=status></p>
+<div class=pair><button class="btn tonal" id=done hidden><svg><use href="#i-check"/></svg>Mark watched</button>
+<a class="btn tonal" id=vlc href=# hidden><svg><use href="#i-out"/></svg>Open in VLC</a></div>
+</div>
+</section>
+<section class=queue aria-labelledby=qh>
+<h2 id=qh>Playlist <span id=qcount class=meta></span></h2>
+<ul id=list></ul>
+<p class=foot>The PC stops when the phone plays. Your place is saved on the PC every few seconds, so the PC goes on from where the phone stopped.</p>
+</section>
+</main>"##;
 
-const JS: &str = r#"const D=JSON.parse(document.getElementById('data').textContent),$=i=>document.getElementById(i),v=$('v');
-let cur=D.cur,base=0,dur=0,busy=false,hideT=0;
+const CSS: &str = r##"[hidden]{display:none!important}
+:root{--bg:#0b0c10;--card:#13151b;--hi:#1b1e26;--line:#24262e;--ink:#e8eaf0;--muted:#a0a5b4;--r:14px;
+--ease:cubic-bezier(.2,.8,.2,1);--enter:cubic-bezier(.22,1,.36,1);--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+--mono:ui-monospace,"Roboto Mono","SF Mono",Menlo,monospace}
+*{box-sizing:border-box}html{background:var(--bg);color:var(--ink);-webkit-tap-highlight-color:transparent}
+body{margin:0 auto;max-width:720px;font:400 16px/1.5 var(--sans);padding:0 16px calc(24px + env(safe-area-inset-bottom))}
+button,a{font:inherit;color:inherit}svg{width:24px;height:24px;fill:currentColor;flex:none}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:56px}
+.mark{font-weight:600;font-size:15px;letter-spacing:-.01em}
+.chip{font:500 12px/1 var(--mono);color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:7px 10px;white-space:nowrap}
+.chip.ok{color:var(--ink)}.chip.ok:before{content:"";display:inline-block;width:6px;height:6px;border-radius:3px;background:#3ccf7a;margin-right:7px;vertical-align:1px}
+#stage{position:relative;aspect-ratio:16/9;background:#000;border-radius:var(--r);overflow:hidden;touch-action:manipulation}
+#stage:fullscreen{border-radius:0;aspect-ratio:auto}
+video{position:absolute;inset:0;width:100%;height:100%;background:#000}
+.bigplay{position:absolute;left:50%;top:50%;width:72px;height:72px;margin:-36px 0 0 -36px;border:0;border-radius:50%;background:var(--acc);color:var(--on-acc);display:grid;place-items:center;cursor:pointer;
+box-shadow:0 8px 28px #0008;transition:transform 150ms var(--ease)}.bigplay svg{width:32px;height:32px;margin-left:3px}
+#stage.fresh{background:radial-gradient(120% 90% at 50% 40%,var(--hi),#000)}
+.spin{position:absolute;left:50%;top:50%;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;border:3px solid #ffffff33;border-top-color:var(--acc);animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+#bar{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:flex-end;background:linear-gradient(#0000 45%,#000b);transition:opacity 200ms var(--ease)}
+#bar.off{opacity:0;pointer-events:none}
+.mid{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);display:flex;justify-content:center;align-items:center;gap:28px}
+.low{display:flex;align-items:center;gap:6px;padding:4px 6px 6px 12px}
+.ib{position:relative;width:44px;height:44px;border:0;border-radius:50%;background:transparent;color:#fff;display:grid;place-items:center;cursor:pointer;transition:transform 150ms var(--ease),background 150ms var(--ease)}
+.ib.lg{width:60px;height:60px;background:#0007}.ib.lg svg{width:30px;height:30px}
+.ib i{position:absolute;font:600 9px/1 var(--sans);font-style:normal;top:50%;left:50%;transform:translate(-50%,-20%)}
+.num{font:500 12px/1 var(--mono);color:#fff;font-variant-numeric:tabular-nums;white-space:nowrap}
+#seek{flex:1;min-width:40px;height:44px;margin:0 4px;background:none;-webkit-appearance:none;appearance:none;--p:0%}
+#seek::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--acc) var(--p),#ffffff40 var(--p))}
+#seek::-moz-range-track{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--acc) var(--p),#ffffff40 var(--p))}
+#seek::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;margin-top:-6px;border-radius:50%;background:#fff;border:0}
+#seek::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:#fff;border:0}
+.now{padding:18px 2px 4px}
+.tag{margin:0;font:500 13px/1 var(--mono);color:var(--acc);letter-spacing:.02em}
+h1{margin:8px 0 4px;font-size:22px;line-height:1.2;font-weight:600;letter-spacing:-.02em;word-break:break-word}
+.meta{margin:0;color:var(--muted);font-size:14px}#msg:empty{display:none}#msg{margin-top:10px}
+.prog{height:4px;border-radius:2px;background:var(--line);overflow:hidden;margin:14px 0 2px}.prog span{display:block;height:100%;background:var(--acc);border-radius:2px}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 18px;border:1px solid transparent;border-radius:12px;text-decoration:none;font-weight:500;font-size:15px;cursor:pointer;
+transition:transform 150ms var(--ease),background 150ms var(--ease),border-color 150ms var(--ease)}
+.btn svg{width:20px;height:20px}
+.primary{width:100%;margin-top:16px;background:var(--acc);color:var(--on-acc);font-weight:600;font-size:16px;min-height:54px}
+.tonal{background:var(--card);border-color:var(--line);color:var(--ink);flex:1;font-size:14px}
+.pair{display:flex;gap:10px;margin-top:10px}
+h2{margin:30px 2px 10px;font-size:15px;font-weight:600;letter-spacing:-.01em}h2 .meta{font-weight:400;margin-left:6px}
+ul{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+li{position:relative;display:flex;align-items:center;gap:14px;padding:12px 6px;border-bottom:1px solid var(--line);cursor:pointer;border-radius:10px;transition:background 150ms var(--ease)}
+li .ib{flex:none;background:var(--hi);color:var(--ink);width:44px;height:44px}li .ib svg{width:20px;height:20px}
+li.cur .ib{background:var(--acc);color:var(--on-acc)}li.cur:before{content:"";position:absolute;left:-10px;top:14px;bottom:14px;width:3px;border-radius:2px;background:var(--acc)}
+li .t{min-width:0;flex:1}li b{display:block;font-weight:500;font-size:15px;line-height:1.3;word-break:break-word}
+li .l{font:500 12px/1 var(--mono);color:var(--muted);margin-right:6px}li small{display:block;color:var(--muted);font-size:13px;margin-top:3px}
+li .rp{height:3px;border-radius:2px;background:var(--line);margin-top:8px;overflow:hidden}li .rp span{display:block;height:100%;background:var(--acc)}
+li.gone b,li.gone .l{color:var(--muted)}li.gone .ib{background:transparent;border:1px solid var(--line);color:var(--muted)}
+.foot{color:var(--muted);font-size:13px;margin:18px 2px 0}
+@media (hover:hover) and (pointer:fine){.btn:hover{transform:translateY(-1px)}.primary:hover{background:color-mix(in srgb,var(--acc) 86%,var(--ink))}
+.tonal:hover{background:var(--hi);border-color:#3a3d48}li:hover{background:var(--card)}.ib:hover{background:#ffffff1f}.bigplay:hover{transform:scale(1.04)}}
+.btn:active{transform:translateY(1px) scale(.985);transition-duration:90ms}.ib:active{transform:scale(.92)}.bigplay:active{transform:scale(.96)}li:active{background:var(--card)}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+@media (prefers-reduced-motion:no-preference){.player{animation:enter 700ms var(--enter) both}.queue{animation:enter 700ms 120ms var(--enter) both}}
+@keyframes enter{from{opacity:0;transform:translateY(12px)}}"##;
+
+const JS: &str = r##"const D=JSON.parse(document.getElementById('data').textContent),$=i=>document.getElementById(i),v=$('v');
+let cur=D.cur,base=0,dur=0,busy=false,hideT=0,started=false;
 const fmt=s=>{s=Math.max(0,Math.floor(s||0));const h=Math.floor(s/3600),m=Math.floor(s/60)%60,x=String(s%60).padStart(2,'0');return h?h+':'+String(m).padStart(2,'0')+':'+x:m+':'+x};
 const now=()=>base+(v.currentTime||0),msg=t=>$('msg').textContent=t||'';
-function vlc(){if(!cur)return;$('vlc').href='intent://'+location.host+'/'+D.token+'/v/'+cur.s+'/'+cur.f+'#Intent;scheme=http;type=video/*;package=org.videolan.vlc;l.position='+Math.floor((cur.p||0)*1000)+';S.title='+encodeURIComponent(cur.n)+';end'}
-function cover(e){$('clabel').textContent=e.l;$('cname').textContent=e.n;
- $('cwhere').textContent=e.pc?'Playing on the PC at '+fmt(e.p):e.p>5?'Stopped at '+fmt(e.p):'Not started';
- const b=$('cgo');b.hidden=false;b.textContent=e.p>5?'Continue from '+fmt(e.p):'Play';b.onclick=()=>start(e);vlc()}
-function list(){const ul=$('list');ul.textContent='';for(const e of D.eps){const li=document.createElement('li');
- li.className=(e.w?'gone ':'')+(cur&&e.s==cur.s&&e.f==cur.f?'cur':'');const b=document.createElement('button');b.textContent='\u25B6';
- const sp=document.createElement('span'),t=document.createElement('b'),sm=document.createElement('small');t.textContent=(e.l?e.l+'  ':'')+e.n;
- sm.textContent=[e.st,e.p>5&&!e.w?'at '+fmt(e.p):''].filter(Boolean).join(', ');sp.append(t,sm);li.append(b,sp);li.onclick=()=>start(e);ul.append(li)}}
-async function start(e){cur=e;$('cover').hidden=true;$('bar').hidden=false;$('wait').hidden=false;msg('');list();vlc();full();
+const ico=n=>{const s=document.createElementNS('http://www.w3.org/2000/svg','svg'),u=document.createElementNS('http://www.w3.org/2000/svg','use');u.setAttribute('href','#i-'+n);s.append(u);return s};
+function vlc(){const a=$('vlc');if(!cur){a.hidden=true;return}a.hidden=false;
+ a.href='intent://'+location.host+'/'+D.token+'/v/'+cur.s+'/'+cur.f+'#Intent;scheme=http;type=video/*;package=org.videolan.vlc;l.position='+Math.floor((cur.p||0)*1000)+';S.title='+encodeURIComponent(cur.n)+';end'}
+function head(e){$('clabel').textContent=e.l||'Episode';$('cname').textContent=e.n;const d=e.d||dur;
+ $('cwhere').textContent=e.pc?'Playing on the PC at '+fmt(e.p)+(d?' of '+fmt(d):''):e.p>5?'Stopped at '+fmt(e.p)+(d?' of '+fmt(d):''):d?fmt(d)+' long, not started':'Not started';
+ $('cprog').hidden=!(e.p>5&&d);if(d)$('cbarfill').style.width=Math.min(100,e.p/d*100)+'%';$('done').hidden=false;vlc()}
+function cover(e){head(e);const b=$('cgo');b.hidden=false;$('cgotext').textContent=e.p>5?'Continue from '+fmt(e.p):'Play';b.onclick=()=>start(e);
+ $('cbig').hidden=false;$('cbig').onclick=()=>start(e);$('stage').classList.add('fresh')}
+function list(){const ul=$('list');ul.textContent='';const left=D.eps.filter(e=>!e.w).length;$('qcount').textContent=left+' to watch';
+ for(const e of D.eps){const li=document.createElement('li'),isCur=cur&&e.s==cur.s&&e.f==cur.f;li.className=(e.w?'gone ':'')+(isCur?'cur':'');
+ const b=document.createElement('button');b.className='ib';b.setAttribute('aria-label','Play '+e.n);b.append(ico(e.w?'check':'play'));
+ const t=document.createElement('div');t.className='t';const n=document.createElement('b');if(e.l){const l=document.createElement('span');l.className='l';l.textContent=e.l;n.append(l)}
+ n.append(e.n);const sm=document.createElement('small');sm.textContent=isCur&&started?'on the phone':[e.st,e.p>5&&!e.w?'stopped at '+fmt(e.p):''].filter(Boolean).join(', ')||'\u00a0';t.append(n,sm);
+ if(e.p>5&&e.d&&!e.w){const r=document.createElement('div');r.className='rp';const f=document.createElement('span');f.style.width=Math.min(100,e.p/e.d*100)+'%';r.append(f);t.append(r)}
+ li.append(b,t);li.onclick=()=>start(e);ul.append(li)}}
+async function start(e){cur=e;started=true;$('cbig').hidden=true;$('cgo').hidden=true;$('cprog').hidden=true;$('stage').classList.remove('fresh');
+ $('bar').hidden=false;$('wait').hidden=false;msg('');head(e);list();full();
  let p=e.p;try{const j=await(await fetch('go/'+e.s+'/'+e.f)).json();p=j.pos;dur=j.dur||e.d||0}catch(x){dur=e.d||0}
  load(Math.max(0,p-3))}
 function load(at){if(dur)at=Math.min(at,Math.max(0,dur-5));base=at;busy=true;$('wait').hidden=false;
  v.src='t/'+cur.s+'/'+cur.f+'?start='+at.toFixed(1);v.play().catch(()=>{});ui()}
 function report(beacon){if(!cur||busy||now()<1)return;cur.p=now();const u='pos/'+cur.s+'/'+cur.f+'?t='+now().toFixed(1);
  if(beacon){navigator.sendBeacon(u)}else fetch(u).then(r=>r.json()).then(j=>{if(j.dur)dur=j.dur}).catch(()=>{})}
-function ui(){const s=$('seek');s.max=Math.max(1,Math.floor(dur||now()+1));if(!s.dragging)s.value=Math.floor(now());
- $('time').textContent=fmt(now())+(dur?' / '+fmt(dur):'');$('bplay').innerHTML=v.paused?'&#9654;':'&#10074;&#10074;'}
+function ui(){const s=$('seek'),mx=Math.max(1,Math.floor(dur||now()+1));s.max=mx;if(!s.dragging)s.value=Math.floor(now());
+ s.style.setProperty('--p',(s.value/mx*100)+'%');$('time').textContent=fmt(s.dragging?+s.value:now());$('total').textContent=dur?fmt(dur):'';
+ $('uplay').setAttribute('href',v.paused?'#i-play':'#i-pause');$('bplay').setAttribute('aria-label',v.paused?'Play':'Pause');
+ const fs=!!document.fullscreenElement;$('ufull').setAttribute('href',fs?'#i-unfull':'#i-full');$('bfull').setAttribute('aria-label',fs?'Leave full screen':'Full screen')}
 function full(){const st=$('stage');if(document.fullscreenElement||!st.requestFullscreen)return;
  st.requestFullscreen().then(()=>screen.orientation&&screen.orientation.lock&&screen.orientation.lock('landscape')).catch(()=>{})}
-function poke(){const b=$('bar');b.classList.remove('off');clearTimeout(hideT);if(!v.paused&&document.fullscreenElement)hideT=setTimeout(()=>b.classList.add('off'),3000)}
+function poke(){const b=$('bar');b.classList.remove('off');clearTimeout(hideT);if(!v.paused)hideT=setTimeout(()=>b.classList.add('off'),3000)}
 v.onplaying=()=>{busy=false;$('wait').hidden=true;poke()};v.onwaiting=()=>{$('wait').hidden=false};
 v.ontimeupdate=ui;v.onpause=()=>{report();ui();poke()};v.onplay=()=>{ui();poke()};
-v.onerror=()=>{if(!v.getAttribute('src'))return;busy=false;$('wait').hidden=true;msg('This episode does not play here. Try "Open in VLC".')};
+v.onerror=()=>{if(!v.getAttribute('src'))return;busy=false;$('wait').hidden=true;msg('This episode does not play here. Try Open in VLC.')};
 v.onended=async()=>{if(dur&&now()<dur-20){msg('The stream stopped. Going on from '+fmt(now())+'.');load(now());return}
  const e=cur;cur=null;let j={};try{j=await(await fetch('end/'+e.s+'/'+e.f)).json()}catch(x){}
- if(j.next){D.eps.forEach(x=>{if(x.s==e.s&&x.f==e.f)x.w=true});cur=j.next;dur=j.next.d||0;list();vlc();msg('');
+ if(j.next){D.eps.forEach(x=>{if(x.s==e.s&&x.f==e.f)x.w=true});cur=j.next;dur=j.next.d||0;head(cur);list();msg('');
   try{await fetch('go/'+cur.s+'/'+cur.f)}catch(x){}load(Math.max(0,cur.p-3))}else{msg('That was the last episode.')}};
-$('stage').onclick=e=>{if(e.target==v)poke()};
+let tapT=0;$('stage').addEventListener('click',e=>{if(!started||e.target.closest('button,input'))return;
+ const r=$('stage').getBoundingClientRect(),x=e.clientX-r.left;
+ if(Date.now()-tapT<300){clearTimeout(hideT);report();load(Math.max(0,now()+(x<r.width/2?-10:10)));tapT=0;return}
+ tapT=Date.now();const b=$('bar');if(b.classList.contains('off'))poke();else if(!v.paused)b.classList.add('off')});
 $('bplay').onclick=()=>{v.paused?v.play():v.pause()};
 $('bback').onclick=()=>{report();load(Math.max(0,now()-10))};$('bfwd').onclick=()=>{report();load(now()+10)};
 $('bfull').onclick=()=>document.fullscreenElement?document.exitFullscreen():full();
+document.addEventListener('fullscreenchange',ui);
 const done=()=>{if(cur){v.pause();busy=true;location.href='done/'+cur.s+'/'+cur.f}};
-$('bnext').onclick=done;$('done').onclick=e=>{e.preventDefault();done()};
-const sk=$('seek');sk.oninput=()=>{sk.dragging=true;$('time').textContent=fmt(sk.value)+(dur?' / '+fmt(dur):'')};
+$('bnext').onclick=done;$('done').onclick=done;
+const sk=$('seek');sk.oninput=()=>{sk.dragging=true;clearTimeout(hideT);ui()};
 sk.onchange=()=>{sk.dragging=false;report();load(+sk.value)};
 setInterval(()=>{if(!v.paused)report()},5000);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)report(true)});addEventListener('pagehide',()=>report(true));
 if(cur){cover(cur)}list();
-const fx=$('fixed'),fixedUrl='http://'+D.name+':'+D.port+'/'+D.token+'/';
-if(location.hostname==D.name){fx.textContent='This is the fixed link. Bookmark it, or add it to the home screen.'}
-else{fx.textContent='Bookmark this page. It needs the PC to keep its address in the network.';
+const fx=$('fixed'),fixedUrl='http://'+D.name+':'+D.port+'/'+D.token+'/';fx.hidden=false;
+if(location.hostname==D.name){fx.textContent='Fixed link';fx.classList.add('ok');fx.title='This link never changes. Bookmark it, or add it to the home screen.'}
+else{fx.textContent='Bookmark this page';fx.title='This link holds the PC\'s address in the network.';
  const ac=new AbortController();setTimeout(()=>ac.abort(),2500);
- fetch(fixedUrl+'ping',{signal:ac.signal}).then(r=>{if(r.ok&&$('bar').hidden)location.replace(fixedUrl)}).catch(()=>{})}"#;
+ fetch(fixedUrl+'ping',{signal:ac.signal}).then(r=>{if(r.ok&&!started)location.replace(fixedUrl)}).catch(()=>{})}"##;
 
 // ---------------------------------------------------------------------------------------------
 // Multicast DNS: the phone asks "who is tqp.local?" and this computer answers with its address.
