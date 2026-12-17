@@ -205,6 +205,8 @@ struct Source {
     skip: String,
     /// File ids of the filler episodes, worked out from `skip`.
     skip_ids: HashSet<usize>,
+    /// Filler episodes the user started by hand: they play like any other episode this session.
+    forced: HashSet<usize>,
     /// Intro and outro skipping for every episode of this source.
     skips: SkipCfg,
     paused: bool,
@@ -256,8 +258,9 @@ impl Source {
         self.all.iter().filter(move |f| chosen && !f.video && self.is_included(f)).map(|f| f.file_id)
     }
 
+    /// A filler episode, unless the user started it by hand.
     fn skipped(&self, f: &EpFile) -> bool {
-        self.skip_ids.contains(&f.file_id)
+        self.skip_ids.contains(&f.file_id) && !self.forced.contains(&f.file_id)
     }
 
     fn key(&self, f: &EpFile) -> String {
@@ -873,6 +876,16 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         let dur = snap().duration;
         cmd(Cmd::Seek((dur - 3.0).max(0.0)));
         case!("rewatch in a torrent: the next episode in order plays after it", until(&view, 40, |v| v.playing == Some(t[2]) && v.started).await);
+        // a filler episode can still be played by hand
+        cmd(Cmd::SkipFiller(t[1]));
+        // episode 2 is watched here, so the row still says watched: the source's filler text tells
+        let marked = until(&view, 5, |v| v.sources.iter().any(|s| s.id == t[1].0 && !s.skip.trim().is_empty())).await;
+        cmd(Cmd::Play(Some(t[1])));
+        case!("filler: a watched episode marked as filler plays when started by hand", marked && until(&view, 60, |v| v.playing == Some(t[1]) && v.started).await);
+        let dur = snap().duration;
+        cmd(Cmd::Seek((dur - 3.0).max(0.0)));
+        case!("filler: the next episode in order plays after it", until(&view, 40, |v| v.playing == Some(t[2]) && v.started).await);
+        cmd(Cmd::SetSkip(t[1].0, String::new()));
         cmd(Cmd::Stop);
         let _ = until(&view, 8, |v| v.playing.is_none()).await;
         let locals: Vec<EpId> = snap().episodes.iter().filter(|e| e.local).map(|e| e.id).collect();
@@ -1379,6 +1392,7 @@ impl Core {
             files: Vec::new(),
             applied: None,
             skip_ids: HashSet::new(),
+            forced: HashSet::new(),
             skip,
             skips: SkipCfg::default(),
             paused,
@@ -1467,6 +1481,7 @@ impl Core {
                 applied: None,
                 skip: String::new(),
                 skip_ids: HashSet::new(),
+                forced: HashSet::new(),
                 skips: self.local_skips.clone(),
                 paused: false,
                 all: Vec::new(),
@@ -2007,7 +2022,9 @@ impl Core {
         let ids: Vec<usize> = s.files.iter().map(|f| f.file_id).collect();
         let keys: Vec<String> = s.files.iter().map(|f| s.key(f)).collect();
         let mut later = false;
-        for i in later_watched(&ids, id.1, |i| self.watched.contains(&keys[i])) {
+        // filler after it stays out: only the one started by hand plays
+        let filler = s.skip_ids.clone();
+        for i in later_watched(&ids, id.1, |i| self.watched.contains(&keys[i]) && !filler.contains(&ids[i])) {
             later |= self.watched.remove(&keys[i]);
         }
         if self.unwatch(id).await {
@@ -4213,6 +4230,14 @@ impl Core {
                     self.tick().await;
                 }
                 Cmd::Play(id) => {
+                    // a filler episode started by hand plays; the playlist goes on in order after it
+                    if let Some(id) = id {
+                        if let Some(s) = self.sources.iter_mut().find(|s| s.id == id.0) {
+                            if s.skip_ids.contains(&id.1) {
+                                s.forced.insert(id.1);
+                            }
+                        }
+                    }
                     match id {
                         // another episode plays: close it and start this one, watched or not
                         Some(id) if self.playing.is_some() => {

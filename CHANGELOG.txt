@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.10.3 (2026-12-17)
+
+- Filler episodes can be played by hand: the play button, a double-click or "Play anyway (filler)" in the row menu. The episode downloads while it plays, and the playlist goes on in order after it. Filler you did not start stays out of the playlist and is never downloaded ahead.
+
 1.10.2 (2026-12-16)
 
 - Simpler controls in picture-in-picture: play/pause, next episode and a button back to the full window. The volume bar and the other buttons are hidden, and the bars are smaller. The full window gets all controls back.

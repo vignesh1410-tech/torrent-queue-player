@@ -2723,7 +2723,7 @@ impl App {
             ]
         } else {
             vec![
-            it(1, if e.state == EpState::Watched { "Play again (downloads it again)" } else if complete || gone { "Play" } else { "Play now (while it downloads)" }, can_play && !active),
+            it(1, if e.state == EpState::Watched { "Play again (downloads it again)" } else if e.state == EpState::Skipped { "Play anyway (filler)" } else if complete || gone { "Play" } else { "Play now (while it downloads)" }, can_play && !active),
             MenuItem::Separator,
             it(2, "Download now", !gone && !complete && e.state != EpState::Downloading && !active),
             if e.state == EpState::Paused {
@@ -2848,10 +2848,11 @@ impl App {
                 if icon_button(ui, Icon::Dots, vec2(28.0, 28.0), false, true).tip("More actions").clicked() {
                     *menu = Some(id);
                 }
-                if e.state != EpState::Skipped
-                    && !playing
+                if !playing
                     && icon_button(ui, Icon::Play, vec2(28.0, 28.0), false, can_play)
-                        .tip(if e.state == EpState::Watched && !e.local {
+                        .tip(if e.state == EpState::Skipped {
+                            "Play this filler episode anyway. The playlist goes on in order after it"
+                        } else if e.state == EpState::Watched && !e.local {
                             "Play this episode again. Its data was deleted, so it downloads again"
                         } else if e.progress >= 1.0 || e.local {
                             "Play this episode"
