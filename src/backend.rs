@@ -339,8 +339,13 @@ struct Core {
     registry: Registry,
     /// The phone page while it is on, the episode the phone took last, and why the page is off.
     phone_task: Option<tokio::task::JoinHandle<()>>,
+    phone_mdns: Option<tokio::task::JoinHandle<()>>,
     phone_ep: Option<EpId>,
+    /// Last position the phone sent, for the play time of the day, and when the state was saved.
+    phone_last: Option<(EpId, f64, Instant)>,
+    phone_saved: Instant,
     phone_url: String,
+    phone_fixed: String,
     phone_note: String,
     port: u16,
     tx: UnboundedSender<Msg>,
@@ -906,8 +911,43 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         cmd(Cmd::Seek((dur - 3.0).max(0.0)));
         case!("filler: the next episode in order plays after it", until(&view, 40, |v| v.playing == Some(t[2]) && v.started).await);
         cmd(Cmd::SetSkip(t[1].0, String::new()));
-        // watch on phone: the page, a torrent episode over HTTP, and the continue link
+        // watch on phone: the page, the hand-off, the conversion, the position, the end, the name
         {
+            async fn get_some(path: &str, want: usize) -> (u16, Vec<u8>) {
+                let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", phone::port())).await else { return (0, Vec::new()) };
+                let _ = c.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).await;
+                let (mut all, mut buf) = (Vec::new(), [0u8; 16384]);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+                while all.len() < want + 512 {
+                    match tokio::time::timeout_at(deadline, c.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => all.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let at = all.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(all.len());
+                let code = String::from_utf8_lossy(&all[..at]).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+                (code, all[at..].to_vec())
+            }
+            async fn mdns_ask(name: &str) -> bool {
+                let Ok(s) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else { return false };
+                let mut q = vec![0x77, 0x77, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+                for l in name.split('.') {
+                    q.push(l.len() as u8);
+                    q.extend_from_slice(l.as_bytes());
+                }
+                q.extend_from_slice(&[0, 0, 1, 0, 1]);
+                let _ = s.set_multicast_loop_v4(true);
+                for _ in 0..3 {
+                    let _ = s.send_to(&q, "224.0.0.251:5353").await;
+                    let mut buf = [0u8; 512];
+                    if let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_secs(1), s.recv_from(&mut buf)).await {
+                        if n >= 16 && buf[0..2] == [0x77, 0x77] && buf[n - 6..n - 4] == [0, 4] {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
             async fn get(path: &str, range: Option<&str>) -> (u16, Vec<u8>) {
                 let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", phone::port())).await else { return (0, Vec::new()) };
                 let extra = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
@@ -931,10 +971,30 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
             case!("phone: a wrong link gets nothing", code == 404);
             let (code, body) = get(&format!("/{tok}/v/{}/{}", t[2].0, t[2].1), Some("bytes=0-99")).await;
             case!("phone: an episode streams with ranges", code == 206 && body.len() == 100);
-            let (code, body) = get(&format!("/{tok}/continue"), None).await;
-            let body = String::from_utf8_lossy(&body).into_owned();
-            case!("phone: the continue link opens the episode that plays in VLC", code == 200 && body.contains(&format!("/v/{}/{}#Intent;", t[2].0, t[2].1)) && body.contains("org.videolan.vlc"));
+            let (code, body) = get(&format!("/{tok}/go/{}/{}", t[2].0, t[2].1), None).await;
+            let go: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            case!("phone: taking the episode gives the PC's position", code == 200 && go["pos"].as_f64().is_some_and(|p| p > 0.0));
             case!("phone: the PC stops when the phone takes over", until(&view, 15, |v| v.playing.is_none()).await);
+            let (code, head) = get_some(&format!("/{tok}/t/{}/{}?start=2", t[2].0, t[2].1), 64 * 1024).await;
+            lines.push(format!("INFO phone conversion: {} bytes", head.len()));
+            case!("phone: the episode converts to MP4 for the browser", code == 200 && head.len() >= 1024 && head.windows(4).take(64).any(|w| w == b"ftyp"));
+            let (code, _) = get(&format!("/{tok}/pos/{}/{}?t=7.5", t[2].0, t[2].1), None).await;
+            case!("phone: the PC keeps the phone's position", code == 200 && until(&view, 5, |v| v.episodes.iter().any(|e| e.id == t[2] && (e.resume - 7.5).abs() < 0.01)).await);
+            let next = snap().episodes.iter().skip_while(|e| e.id != t[2]).skip(1).find(|e| !matches!(e.state, EpState::Watched | EpState::Skipped)).map(|e| e.id);
+            let (code, body) = get(&format!("/{tok}/end/{}/{}", t[2].0, t[2].1), None).await;
+            let end: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let got = end["next"]["s"].as_u64().zip(end["next"]["f"].as_u64()).map(|(s, f)| (s as usize, f as usize));
+            case!(
+                "phone: an episode that ends on the phone is watched, and the next one follows",
+                code == 200 && got == next && until(&view, 5, |v| v.episodes.iter().any(|e| e.id == t[2] && e.state == EpState::Watched)).await
+            );
+            let (code, _) = get(&format!("/{tok}/continue"), None).await;
+            case!("phone: links of earlier versions still work", code == 302);
+            if snap().phone_fixed.is_empty() {
+                lines.push("INFO phone: the name is not announced on this computer".into());
+            } else {
+                case!("phone: the computer answers for its fixed name", mdns_ask(phone::name()).await);
+            }
             g.phone = false;
             cmd(Cmd::Settings(g));
             let _ = until(&view, 5, |v| v.phone_url.is_empty()).await;
@@ -1238,8 +1298,12 @@ impl Core {
             session,
             registry,
             phone_task: None,
+            phone_mdns: None,
             phone_ep: None,
+            phone_last: None,
+            phone_saved: Instant::now(),
             phone_url: String::new(),
+            phone_fixed: String::new(),
             phone_note: String::new(),
             port,
             tx,
@@ -1378,10 +1442,11 @@ impl Core {
     /// Starts or stops the phone page to match the setting.
     async fn phone_apply(&mut self) {
         if !self.settings.phone {
-            if let Some(t) = self.phone_task.take() {
+            for t in [self.phone_task.take(), self.phone_mdns.take()].into_iter().flatten() {
                 t.abort();
             }
             self.phone_url.clear();
+            self.phone_fixed.clear();
             self.phone_note.clear();
             return;
         }
@@ -1396,6 +1461,10 @@ impl Core {
             send: Box::new(move |c| {
                 let _ = to_core.send(Msg::Cmd(c));
             }),
+            mpv: self.mpv_path.clone(),
+            stream_port: self.port,
+            durs: Mutex::new(HashMap::new()),
+            conv: std::sync::atomic::AtomicU64::new(0),
         });
         match phone::serve(phone::port(), ph).await {
             Ok(t) => {
@@ -1408,8 +1477,62 @@ impl Core {
                 if self.phone_url.is_empty() {
                     self.phone_note = "This computer is not on a network. Connect it to the same Wi-Fi as the phone.".into();
                 }
+                // the fixed name: phones in the network ask for it, this computer answers
+                match phone::mdns(phone::name()) {
+                    Ok(t) => {
+                        self.phone_mdns = Some(t);
+                        self.phone_fixed = format!("http://{}:{}/{}/", phone::name(), phone::port(), self.settings.phone_token);
+                    }
+                    // port 5353 is taken for good: the address with the IP still works
+                    Err(_) => {}
+                }
             }
             Err(e) => self.phone_note = format!("The phone page could not start on port {}: {e}. Another program may use that port.", phone::port()),
+        }
+    }
+
+    /// The phone reports where it is: the position is kept like the PC's own, the time counts as
+    /// play time, and an episode played past the watched mark (or to its end) is watched.
+    async fn phone_pos(&mut self, id: EpId, pos: f64, dur: f64, ended: bool) {
+        // the PC plays it again: the PC's position counts
+        if self.playing == Some(id) {
+            return;
+        }
+        let Some(key) = self.key_of(id) else { return };
+        if dur > 0.0 {
+            self.durations.entry(key.clone()).or_insert(dur);
+        }
+        if let Some((last_id, last_pos, at)) = self.phone_last {
+            let step = pos - last_pos;
+            if last_id == id && step > 0.0 && step <= at.elapsed().as_secs_f64() + 5.0 {
+                self.today().secs += step;
+            }
+        }
+        self.phone_last = Some((id, pos, Instant::now()));
+        let len = self.durations.get(&key).copied().unwrap_or(dur);
+        let watched = ended || (len > 0.0 && pos / len * 100.0 >= self.settings.watched_percent);
+        if watched {
+            if !self.watched.contains(&key) {
+                self.today().eps += 1;
+            }
+            if self.last.as_deref() == Some(key.as_str()) {
+                self.last = None;
+            }
+            self.phone_ep = None;
+            self.phone_last = None;
+            self.mark_watched(&key);
+            self.phone_saved = Instant::now();
+            self.tick().await;
+            return;
+        }
+        if pos > 5.0 {
+            self.resume.insert(key.clone(), pos);
+            self.last = Some(key);
+        }
+        self.phone_ep = Some(id);
+        if self.phone_saved.elapsed() >= Duration::from_secs(15) {
+            self.phone_saved = Instant::now();
+            self.persist();
         }
     }
 
@@ -2750,6 +2873,7 @@ impl Core {
             rtx_note: self.rtx_note(),
             gpu_active: self.adapter().cloned().unwrap_or_else(|| "system default".into()),
             phone_url: self.phone_url.clone(),
+            phone_fixed: self.phone_fixed.clone(),
             phone_note: self.phone_note.clone(),
             settings: self.settings.clone(),
             settings_seq: self.settings_seq,
@@ -4619,16 +4743,17 @@ impl Core {
                     }
                 }
                 Cmd::Phone(id) => {
-                    if self.playing == Some(id) {
+                    if self.playing.is_some() {
                         // the PC stops here and saves the position; the phone goes on from it
                         self.stop_chain = true;
                         self.mpv_send(json!(["quit"]));
-                    } else if self.playing.is_none() {
+                    } else {
                         let _ = self.rewatch_from(id).await;
                     }
                     self.phone_ep = Some(id);
                     self.tick().await;
                 }
+                Cmd::PhonePos(id, pos, dur, ended) => self.phone_pos(id, pos, dur, ended).await,
                 Cmd::Quit => {
                     self.mpv_send(json!(["quit"]));
                     if self.playing.is_some() && self.pb.pos > 5.0 && self.pb.percent < self.settings.watched_percent {

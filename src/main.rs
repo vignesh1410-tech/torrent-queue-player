@@ -3353,27 +3353,28 @@ impl App {
             ui,
             &mut s.phone,
             "Watch on phone",
-            "Serves a page for phones in the same network. Its link stays the same, so bookmark it once: it opens what you watched last, at the same place, in VLC on the phone, and the PC stops. Only devices in this network with the link get in. Windows may ask once whether the app may accept connections.",
+            "Serves a page for phones in the same network: the playlist and a player. The phone plays in its browser from where you stopped, the PC stops, and the PC learns where the phone stopped. The link stays the same, so bookmark it once. Only devices in this network with the link get in. Windows may ask once whether the app may accept connections.",
         );
         if s.phone {
             if !v.phone_note.is_empty() {
                 ui.add(egui::Label::new(RichText::new(v.phone_note.as_str()).small().color(RED())).wrap());
             } else if !v.phone_url.is_empty() {
-                let link = format!("{}continue", v.phone_url);
-                ui.add(egui::Label::new(muted("Scan with the phone camera, then bookmark the page:")).wrap());
-                qr_code(ui, &link, 180.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(RichText::new(link.as_str()).small().color(TEXT())).wrap());
-                    if ui.add(egui::Button::new(RichText::new("Copy").small()).frame(false)).tip("Copies the link.").clicked() {
-                        ui.ctx().copy_text(link.clone());
-                    }
-                });
-                ui.add(
-                    egui::Label::new(muted(
-                        "The link holds this computer's network address. If the router gives the PC a new address, the link changes: a fixed address for the PC in the router keeps it the same.",
-                    ))
-                    .wrap(),
-                );
+                ui.add(egui::Label::new(muted("Scan with the phone camera (same Wi-Fi), then bookmark the page:")).wrap());
+                qr_code(ui, &v.phone_url, 180.0);
+                let link_row = |ui: &mut egui::Ui, link: &str, what: &str| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Label::new(RichText::new(link).small().color(TEXT())).wrap());
+                        if ui.add(egui::Button::new(RichText::new("Copy").small()).frame(false)).tip(what).clicked() {
+                            ui.ctx().copy_text(link.to_string());
+                        }
+                    });
+                };
+                if !v.phone_fixed.is_empty() {
+                    ui.add(egui::Label::new(muted("Fixed link: it never changes. The page switches to it by itself when the phone can use it (most Android phones from Android 12 on).")).wrap());
+                    link_row(ui, &v.phone_fixed, "Copies the fixed link.");
+                    ui.add(egui::Label::new(muted("With the PC's address, for phones that cannot use the name:")).wrap());
+                }
+                link_row(ui, &v.phone_url, "Copies the link with the PC's address. It changes when the router gives the PC a new address.");
             }
         }
         ui.add_space(4.0);

@@ -53,7 +53,6 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub range: Option<String>,
-    pub host: Option<String>,
 }
 
 /// Reads the request head (up to 16 KiB). None when the peer closed or sent too much.
@@ -74,7 +73,7 @@ pub async fn read_request(sock: &mut TcpStream) -> anyhow::Result<Option<Request
     let path = first.next().unwrap_or("").to_string();
     let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
     let get = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
-    Ok(Some(Request { method, path, range: get("range"), host: get("host") }))
+    Ok(Some(Request { method, path, range: get("range") }))
 }
 
 /// Answers with the bytes the Range header asks for (or all of them), from any seekable reader.

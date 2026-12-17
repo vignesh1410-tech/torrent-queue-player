@@ -926,6 +926,9 @@ pub enum Cmd {
     Settings(Settings),
     /// The phone page takes an episode: the PC stops it, and it stays in the download selection.
     Phone(EpId),
+    /// The phone's position in an episode (seconds), the episode's length (0 when not known), and
+    /// whether the episode ended there.
+    PhonePos(EpId, f64, f64, bool),
     Quit,
 }
 
@@ -985,8 +988,10 @@ pub struct View {
     pub rtx_note: String,
     /// Adapter the next episode renders on ("system default" for auto).
     pub gpu_active: String,
-    /// Address of the phone page (empty while it is off), and why it could not start.
+    /// Address of the phone page with the PC's IP (empty while it is off), the fixed address with
+    /// the name (empty when the name could not be announced), and why the page could not start.
     pub phone_url: String,
+    pub phone_fixed: String,
     pub phone_note: String,
     pub mpv_found: bool,
     pub shaders_found: bool,

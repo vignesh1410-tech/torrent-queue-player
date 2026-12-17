@@ -1,6 +1,6 @@
 [package]
 name = "torrent-queue-player"
-version = "1.12.0"
+version = "1.13.0"
 edition = "2024"
 description = "Queue torrents, stream with mpv on the GPU, prefetch next episodes, auto-delete watched ones."
 
@@ -17,7 +17,8 @@ qrcode = { version = "0.14", default-features = false }
 tracing = "0.1"
 flate2 = "1"
 reqwest = { version = "0.13", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
+socket2 = "0.6"
 rfd = "0.15"
 fs4 = "0.13"
 regex = "1.13.2"

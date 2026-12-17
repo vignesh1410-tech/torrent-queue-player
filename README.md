@@ -56,11 +56,12 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 
 **Watch on phone**
 
-- Turn on Watch on phone in Options. The app serves a page for phones in the same network on port 42421. Scan the QR code once and bookmark the link (or add it to the home screen).
-- The link stays the same and always opens what you watched last, at the same place, in [VLC for Android](https://play.google.com/store/apps/details?id=org.videolan.vlc), which plays every file type and its subtitles. The PC stops when the phone takes over.
-- The page lists the playlist, with a play button per episode and a button to mark the episode watched and go to the next one.
-- Only devices in the home network (private addresses) with the link get in; the link holds a random part made once. The link contains the PC's network address: give the PC a fixed address in the router to keep the link the same for good.
-- The phone's place in an episode stays on the phone. Back on the PC, the episode starts where the PC stopped.
+- Turn on Watch on phone in Options. The app serves a page with a player and the playlist for phones in the same network on port 42421. Scan the QR code once and bookmark the page (or add it to the home screen).
+- The link stays the same: `http://tqp.local:42421/<secret>/`. The app answers multicast DNS for the name `tqp.local`, so the link does not depend on the PC's address. The page opened from the QR code switches to it by itself when the phone can use the name (Android 12 and later, as a rule); otherwise the link with the PC's address works too.
+- The phone plays in its browser, from where you stopped. The bundled mpv converts the episode on the fly to H.264 and AAC, up to 720p, with the subtitles drawn into the picture, because phone browsers do not play AC3 sound or Matroska subtitles. Seeking starts a new conversion from that point.
+- The PC stops when the phone plays. The page sends its position every 5 seconds and when it closes: back on the PC, the episode goes on where the phone stopped. An episode played past the watched mark on the phone counts as watched, and the next one starts on the phone by itself.
+- The page also has "Watched, next one" and "Open in VLC" (the file as it is, without position sync).
+- Only devices in the home network (private addresses) with the link get in; the link holds a random part made once. Nothing in Windows is changed: no firewall rule and no port forward.
 
 **Simple by default**
 

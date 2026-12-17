@@ -1,6 +1,13 @@
 Torrent Queue Player - changes
 ==============================
 
+1.13.0 (2026-12-17)
+
+- The phone plays in its browser now, with its own controls (play, back and forward 10 seconds, a seek bar, next episode, full screen). mpv converts the episode on the fly to a format phone browsers play (H.264 and AAC, up to 720p, subtitles drawn in), so files with AC3 sound play on the phone too.
+- The PC learns where the phone stopped: the page sends its position every 5 seconds and when it closes. Back on the PC, the episode goes on from there. An episode played to the watched mark on the phone counts as watched, and the next one starts on the phone. Phone time counts in the watch history.
+- Fixed link: http://tqp.local:42421/<secret>/. The app answers for the name tqp.local in the home network, so the link stays the same when the router gives the PC a new address. The page from the QR code switches to it by itself when the phone can use the name.
+- "Open in VLC" stays on the page for files the browser cannot play.
+
 1.12.0 (2026-12-17)
 
 - Watch on phone (Options, off until you turn it on). The app serves a page for phones in the same network. Scan the QR code once and bookmark the link, or add it to the home screen: it always opens what you watched last, at the same place, in VLC on the phone, and the PC stops. The link stays the same between runs (port 42421 and a secret part made once). The page also lists the playlist with a play button per episode and a "Watched, next one" button.
