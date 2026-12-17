@@ -54,6 +54,14 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Clip export (Ctrl+K): saves the part between the A and B marks as an .mkv file.
 - Watch history: play time and finished episodes per day.
 
+**Watch on phone**
+
+- Turn on Watch on phone in Options. The app serves a page for phones in the same network on port 42421. Scan the QR code once and bookmark the link (or add it to the home screen).
+- The link stays the same and always opens what you watched last, at the same place, in [VLC for Android](https://play.google.com/store/apps/details?id=org.videolan.vlc), which plays every file type and its subtitles. The PC stops when the phone takes over.
+- The page lists the playlist, with a play button per episode and a button to mark the episode watched and go to the next one.
+- Only devices in the home network (private addresses) with the link get in; the link holds a random part made once. The link contains the PC's network address: give the PC a fixed address in the router to keep the link the same for good.
+- The phone's place in an episode stays on the phone. Back on the PC, the episode starts where the PC stopped.
+
 **Simple by default**
 
 - The options panel shows five settings: Picture (Auto, Off or your own preset), Subtitles, Play the next episode, Delete watched episodes and Light mode. Everything else is under More settings, folded at each start, and keeps working with the values it has.
@@ -116,6 +124,7 @@ Run the tests with `cargo test`.
 | `src\main.rs` | Window, panels, playlist (egui) |
 | `src\backend.rs` | Torrent session, download window, mpv control over JSON IPC, state |
 | `src\stream.rs` | Local HTTP range server that feeds mpv from a torrent while it downloads |
+| `src\phone.rs` | Phone page in the home network: playlist, streams, hand-off to VLC |
 | `src\net.rs` | SOCKS5 proxy inside the app for the several-networks option |
 | `src\types.rs` | Settings, commands, view types |
 | `src\keys.rs` | Keyboard shortcuts: the bundled layout and the user's changes |

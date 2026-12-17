@@ -306,6 +306,10 @@ pub struct Settings {
     pub controller: bool,
     /// Playback pauses when the lid closes, the screen goes off or Windows goes to sleep.
     pub pause_on_lid: bool,
+    /// Watch on a phone in the same network: the phone page is served.
+    pub phone: bool,
+    /// Secret part of the phone page address; made once, kept so that the phone's bookmark stays valid.
+    pub phone_token: String,
     /// Torrent files without playable data get the Windows Hidden attribute.
     pub hide_emptied: bool,
     /// "Next episode" card: seconds before the end at which it appears (0 = never).
@@ -812,6 +816,8 @@ impl Default for Settings {
             media_global: false,
             controller: true,
             pause_on_lid: true,
+            phone: false,
+            phone_token: String::new(),
             sched_on: false,
             day_start: "07:00".to_string(),
             night_start: "23:00".to_string(),
@@ -918,6 +924,8 @@ pub enum Cmd {
     Pip(bool),
     /// Full new settings; backend persists and applies changes live to mpv.
     Settings(Settings),
+    /// The phone page takes an episode: the PC stops it, and it stays in the download selection.
+    Phone(EpId),
     Quit,
 }
 
@@ -977,6 +985,9 @@ pub struct View {
     pub rtx_note: String,
     /// Adapter the next episode renders on ("system default" for auto).
     pub gpu_active: String,
+    /// Address of the phone page (empty while it is off), and why it could not start.
+    pub phone_url: String,
+    pub phone_note: String,
     pub mpv_found: bool,
     pub shaders_found: bool,
     /// Free bytes on the download drive.

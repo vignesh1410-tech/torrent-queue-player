@@ -1,6 +1,12 @@
 Torrent Queue Player - changes
 ==============================
 
+1.12.0 (2026-12-17)
+
+- Watch on phone (Options, off until you turn it on). The app serves a page for phones in the same network. Scan the QR code once and bookmark the link, or add it to the home screen: it always opens what you watched last, at the same place, in VLC on the phone, and the PC stops. The link stays the same between runs (port 42421 and a secret part made once). The page also lists the playlist with a play button per episode and a "Watched, next one" button.
+- Only devices in the home network with the link get in. Nothing in Windows is changed by the app. Windows may ask once whether the app may accept connections.
+- While the phone watches, the next episodes after the phone's episode download ahead.
+
 1.11.1 (2026-12-17)
 
 - Fixed: fullscreen could show a black picture while the sound played, until fullscreen was toggled a few times. A window exactly the size of the screen lets Windows and the graphics driver show the app's own surface directly and leave out the video inside it. Fullscreen is now a borderless window one pixel taller than the screen, which keeps the video in view. Leaving fullscreen puts the window back as it was, maximised or not.

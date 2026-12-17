@@ -3,6 +3,7 @@
 mod backend;
 mod keys;
 mod pad;
+mod phone;
 mod power;
 mod theme;
 mod net;
@@ -1376,6 +1377,25 @@ fn fold_all_row(ui: &mut egui::Ui, names: &[&str]) {
             }
         });
     });
+}
+
+/// A QR code for `text`, `side` points wide, dark modules on white (phone cameras need the contrast).
+fn qr_code(ui: &mut egui::Ui, text: &str, side: f32) {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else { return };
+    let n = code.width();
+    let colors = code.to_colors();
+    let quiet = 2;
+    let cell = (side / (n + 2 * quiet) as f32).floor().max(1.0);
+    let full = cell * (n + 2 * quiet) as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(full, full), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), Color32::WHITE);
+    for (i, c) in colors.iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            let (x, y) = ((i % n + quiet) as f32, (i / n + quiet) as f32);
+            p.rect_filled(egui::Rect::from_min_size(rect.min + vec2(x * cell, y * cell), vec2(cell, cell)), CornerRadius::ZERO, Color32::BLACK);
+        }
+    }
 }
 
 /// One choice out of several, as a grid of equal chips. Exactly one is lit.
@@ -3329,6 +3349,33 @@ impl App {
         toggle_row(ui, &mut s.autoplay, "Play the next episode", "Starts the next episode when one ends.");
         toggle_row(ui, &mut s.autodelete, "Delete watched episodes", "Deletes each downloaded episode once it is watched, to free disk space. Local files are never deleted.");
         toggle_row(ui, &mut s.light_mode, "Light mode", "Light panels with dark text. The video and the controls on it stay as they are.");
+        toggle_row(
+            ui,
+            &mut s.phone,
+            "Watch on phone",
+            "Serves a page for phones in the same network. Its link stays the same, so bookmark it once: it opens what you watched last, at the same place, in VLC on the phone, and the PC stops. Only devices in this network with the link get in. Windows may ask once whether the app may accept connections.",
+        );
+        if s.phone {
+            if !v.phone_note.is_empty() {
+                ui.add(egui::Label::new(RichText::new(v.phone_note.as_str()).small().color(RED())).wrap());
+            } else if !v.phone_url.is_empty() {
+                let link = format!("{}continue", v.phone_url);
+                ui.add(egui::Label::new(muted("Scan with the phone camera, then bookmark the page:")).wrap());
+                qr_code(ui, &link, 180.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(RichText::new(link.as_str()).small().color(TEXT())).wrap());
+                    if ui.add(egui::Button::new(RichText::new("Copy").small()).frame(false)).tip("Copies the link.").clicked() {
+                        ui.ctx().copy_text(link.clone());
+                    }
+                });
+                ui.add(
+                    egui::Label::new(muted(
+                        "The link holds this computer's network address. If the router gives the PC a new address, the link changes: a fixed address for the PC in the router keeps it the same.",
+                    ))
+                    .wrap(),
+                );
+            }
+        }
         ui.add_space(4.0);
         divider(ui);
     }

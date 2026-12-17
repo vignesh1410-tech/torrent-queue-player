@@ -102,7 +102,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot 0.12.5",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -3580,6 +3580,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quanta"
 version = "0.12.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4752,13 +4758,15 @@ dependencies = [
 
 [[package]]
 name = "torrent-queue-player"
-version = "1.11.1"
+version = "1.12.0"
 dependencies = [
  "anyhow",
  "eframe",
  "flate2",
  "fs4",
+ "getrandom 0.3.4",
  "librqbit",
+ "qrcode",
  "raw-window-handle",
  "regex",
  "reqwest",

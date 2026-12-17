@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::net;
 use crate::keys;
 use crate::pad;
+use crate::phone;
 use crate::power;
 use crate::update;
 use crate::upnp;
@@ -336,6 +337,11 @@ struct Core {
     settings: Settings,
     session: Arc<Session>,
     registry: Registry,
+    /// The phone page while it is on, the episode the phone took last, and why the page is off.
+    phone_task: Option<tokio::task::JoinHandle<()>>,
+    phone_ep: Option<EpId>,
+    phone_url: String,
+    phone_note: String,
     port: u16,
     tx: UnboundedSender<Msg>,
     view: Arc<Mutex<View>>,
@@ -550,6 +556,9 @@ pub fn start(ctx: egui::Context, paths: Paths) -> Backend {
     } else {
         from_portable(&paths.resource_dir, &settings.download_dir)
     };
+    if settings.phone_token.len() < 32 {
+        settings.phone_token = new_token();
+    }
     let view = Arc::new(Mutex::new(View::default()));
     let (tx, rx) = unbounded_channel();
     let shared = Shared {
@@ -621,6 +630,17 @@ fn later_watched(ids: &[usize], id: usize, watched: impl Fn(usize) -> bool) -> V
 /// down the playlist gets nothing until the window reaches its first episode.
 fn playlist_window<T: Clone>(order: &[T], start: usize, prefetch: usize, held: impl Fn(usize) -> bool) -> Vec<T> {
     order.iter().enumerate().skip(start).filter(|(i, _)| !held(*i)).take(prefetch + 1).map(|(_, e)| e.clone()).collect()
+}
+
+/// 32 hex digits from the system's random source, for the phone page address.
+fn new_token() -> String {
+    let mut b = [0u8; 16];
+    if getrandom::fill(&mut b).is_err() {
+        // never expected; the time still differs from run to run
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        b.copy_from_slice(&t.to_le_bytes());
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// uosc options in picture-in-picture: play/pause, next episode and the way back, nothing else.
@@ -886,6 +906,44 @@ async fn selftest(dir: PathBuf, data: PathBuf, tx: UnboundedSender<Msg>, view: A
         cmd(Cmd::Seek((dur - 3.0).max(0.0)));
         case!("filler: the next episode in order plays after it", until(&view, 40, |v| v.playing == Some(t[2]) && v.started).await);
         cmd(Cmd::SetSkip(t[1].0, String::new()));
+        // watch on phone: the page, a torrent episode over HTTP, and the continue link
+        {
+            async fn get(path: &str, range: Option<&str>) -> (u16, Vec<u8>) {
+                let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", phone::port())).await else { return (0, Vec::new()) };
+                let extra = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
+                let _ = c.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra}\r\n", phone::port()).as_bytes()).await;
+                let mut all = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(20), c.read_to_end(&mut all)).await;
+                let at = all.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(all.len());
+                let code = String::from_utf8_lossy(&all[..at]).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+                (code, all[at..].to_vec())
+            }
+            let mut g = snap().settings;
+            g.phone = true;
+            cmd(Cmd::Settings(g.clone()));
+            let tok = g.phone_token.clone();
+            let _ = until(&view, 5, |v| !v.phone_url.is_empty() || !v.phone_note.is_empty()).await;
+            lines.push(format!("INFO phone page: {}{}", if snap().phone_url.is_empty() { "no address" } else { "address known" }, snap().phone_note));
+            let name = snap().episodes.iter().find(|e| e.id == t[2]).map(|e| e.name.clone()).unwrap_or_default();
+            let (code, body) = get(&format!("/{tok}/"), None).await;
+            case!("phone: the page lists the playlist", code == 200 && tok.len() == 32 && String::from_utf8_lossy(&body).contains(&name));
+            let (code, _) = get("/not-the-token/", None).await;
+            case!("phone: a wrong link gets nothing", code == 404);
+            let (code, body) = get(&format!("/{tok}/v/{}/{}", t[2].0, t[2].1), Some("bytes=0-99")).await;
+            case!("phone: an episode streams with ranges", code == 206 && body.len() == 100);
+            let (code, body) = get(&format!("/{tok}/continue"), None).await;
+            let body = String::from_utf8_lossy(&body).into_owned();
+            case!("phone: the continue link opens the episode that plays in VLC", code == 200 && body.contains(&format!("/v/{}/{}#Intent;", t[2].0, t[2].1)) && body.contains("org.videolan.vlc"));
+            case!("phone: the PC stops when the phone takes over", until(&view, 15, |v| v.playing.is_none()).await);
+            g.phone = false;
+            cmd(Cmd::Settings(g));
+            let _ = until(&view, 5, |v| v.phone_url.is_empty()).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (code, _) = get(&format!("/{tok}/"), None).await;
+            case!("phone: switched off, the page is gone", code == 0);
+            cmd(Cmd::Play(Some(t[2])));
+            let _ = until(&view, 40, |v| v.playing == Some(t[2]) && v.started).await;
+        }
         cmd(Cmd::Stop);
         let _ = until(&view, 8, |v| v.playing.is_none()).await;
         let locals: Vec<EpId> = snap().episodes.iter().filter(|e| e.local).map(|e| e.id).collect();
@@ -1179,6 +1237,10 @@ impl Core {
             settings,
             session,
             registry,
+            phone_task: None,
+            phone_ep: None,
+            phone_url: String::new(),
+            phone_note: String::new(),
             port,
             tx,
             view,
@@ -1301,6 +1363,7 @@ impl Core {
     async fn run(mut self, mut rx: UnboundedReceiver<Msg>) {
         let mut iv = tokio::time::interval(Duration::from_secs(1));
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.phone_apply().await;
         loop {
             tokio::select! {
                 _ = iv.tick() => self.tick().await,
@@ -1309,6 +1372,44 @@ impl Core {
                     Some(m) => if self.handle(m).await { break },
                 },
             }
+        }
+    }
+
+    /// Starts or stops the phone page to match the setting.
+    async fn phone_apply(&mut self) {
+        if !self.settings.phone {
+            if let Some(t) = self.phone_task.take() {
+                t.abort();
+            }
+            self.phone_url.clear();
+            self.phone_note.clear();
+            return;
+        }
+        if self.phone_task.is_some() {
+            return;
+        }
+        let to_core = self.tx.clone();
+        let ph = Arc::new(phone::Phone {
+            view: self.view.clone(),
+            reg: self.registry.clone(),
+            token: self.settings.phone_token.clone(),
+            send: Box::new(move |c| {
+                let _ = to_core.send(Msg::Cmd(c));
+            }),
+        });
+        match phone::serve(phone::port(), ph).await {
+            Ok(t) => {
+                self.phone_task = Some(t);
+                self.phone_note.clear();
+                self.phone_url = match phone::lan_ip() {
+                    Some(ip) => format!("http://{ip}:{}/{}/", phone::port(), self.settings.phone_token),
+                    None => String::new(),
+                };
+                if self.phone_url.is_empty() {
+                    self.phone_note = "This computer is not on a network. Connect it to the same Wi-Fi as the phone.".into();
+                }
+            }
+            Err(e) => self.phone_note = format!("The phone page could not start on port {}: {e}. Another program may use that port.", phone::port()),
         }
     }
 
@@ -2570,9 +2671,14 @@ impl Core {
                 .collect();
         }
         let pending = self.pending();
-        let start = self.playing.and_then(|p| pending.iter().position(|e| e.0 == p)).unwrap_or(0);
+        // the phone watches when nothing plays on the PC: the next episodes follow its episode
+        let at = self.playing.or(self.phone_ep);
+        let start = at.and_then(|p| pending.iter().position(|e| e.0 == p)).unwrap_or(0);
         let mut window: HashSet<EpId> = HashSet::new();
         if let Some(p) = self.playing {
+            window.insert(p);
+        }
+        if let Some(p) = self.phone_ep {
             window.insert(p);
         }
         if !self.hold_prefetch() {
@@ -2643,6 +2749,8 @@ impl Core {
             video_size: self.pb.size.split_once('x').map(|(w, h)| (w.parse().unwrap_or(0), h.parse().unwrap_or(0))).unwrap_or((0, 0)),
             rtx_note: self.rtx_note(),
             gpu_active: self.adapter().cloned().unwrap_or_else(|| "system default".into()),
+            phone_url: self.phone_url.clone(),
+            phone_note: self.phone_note.clone(),
             settings: self.settings.clone(),
             settings_seq: self.settings_seq,
             shader_note: self.shader_note(),
@@ -4496,6 +4604,9 @@ impl Core {
                     pad::GLOBAL_MEDIA.store(self.settings.media_global, AtomicOrdering::Relaxed);
                     pad::CONTROLLER.store(self.settings.controller, AtomicOrdering::Relaxed);
                     power::PAUSE_ON_LID.store(self.settings.pause_on_lid, AtomicOrdering::Relaxed);
+                    if old.phone != self.settings.phone {
+                        self.phone_apply().await;
+                    }
                     self.apply_live(&old, &self.settings);
                     self.apply_limits();
                     self.persist();
@@ -4506,6 +4617,17 @@ impl Core {
                     {
                         self.tick().await;
                     }
+                }
+                Cmd::Phone(id) => {
+                    if self.playing == Some(id) {
+                        // the PC stops here and saves the position; the phone goes on from it
+                        self.stop_chain = true;
+                        self.mpv_send(json!(["quit"]));
+                    } else if self.playing.is_none() {
+                        let _ = self.rewatch_from(id).await;
+                    }
+                    self.phone_ep = Some(id);
+                    self.tick().await;
                 }
                 Cmd::Quit => {
                     self.mpv_send(json!(["quit"]));
