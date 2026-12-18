@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.13.5 (2026-12-18)
+
+- Fullscreen really covers the taskbar now. 1.13.4 only asked the taskbar to step back, and it did not. In fullscreen the window now stays above the taskbar while the app is in front. Switch to another app and the window drops back under it; leave fullscreen and the "Always on top" choice comes back.
+
 1.13.4 (2026-12-18)
 
 - Fullscreen now covers the taskbar, also when the taskbar is on the side of the screen. The app tells the taskbar that its window is fullscreen; the taskbar goes behind the picture while the app is in front.

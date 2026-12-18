@@ -644,6 +644,7 @@ mod video {
         GetCursorPos, GetWindow, GetWindowRect, GetWindowLongPtrW, HMENU, IsZoomed, SW_MAXIMIZE, SWP_NOZORDER, HWND_TOP, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
         MF_STRING, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, SW_RESTORE, SWP_FRAMECHANGED, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WNDCLASSW, WindowFromPoint, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        GWL_EXSTYLE, GetForegroundWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -853,6 +854,34 @@ mod video {
                 }
                 let vt = *(list as *const *const TaskbarList2Vtbl);
                 ((*vt).mark_fullscreen_window)(list, self.parent, on as i32);
+            }
+        }
+
+        /// True when the app window is the one the user is working in.
+        pub fn is_foreground(&self) -> bool {
+            unsafe { GetForegroundWindow() == self.parent }
+        }
+
+        /// Keeps the app window above (or no longer above) the taskbar and other always-on-top
+        /// windows. Used in fullscreen while the app is in front, because the taskbar does not
+        /// always step back by itself. Dropping it puts the window just under the window now in
+        /// front, so that the other app stays on top. Changes only the window's stacking.
+        pub fn set_topmost(&self, on: bool) {
+            unsafe {
+                let now = GetWindowLongPtrW(self.parent, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+                if now == on {
+                    return;
+                }
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                if on {
+                    SetWindowPos(self.parent, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                } else {
+                    SetWindowPos(self.parent, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                    let fg = GetForegroundWindow();
+                    if !fg.is_null() && fg != self.parent {
+                        SetWindowPos(self.parent, fg, 0, 0, 0, 0, flags);
+                    }
+                }
             }
         }
 
@@ -4716,6 +4745,21 @@ impl eframe::App for App {
         if self.fullscreen && self.fs_at.is_some() && !test_bg() {
             if let Some(vw) = &self.video {
                 vw.fill_monitor();
+            }
+        }
+        // fullscreen: above the taskbar while the app is in front; back to the user's
+        // "on top" choice when fullscreen ends or another app comes forward
+        if !test_bg() {
+            if let Some(vw) = &self.video {
+                if self.fullscreen {
+                    let front = vw.is_foreground();
+                    vw.set_topmost(front || self.on_top);
+                    if front {
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    }
+                } else if self.fs_at.is_some() && self.mini.is_none() {
+                    vw.set_topmost(self.on_top);
+                }
             }
         }
         // after a fullscreen change the window settles over a few frames: keep following it
