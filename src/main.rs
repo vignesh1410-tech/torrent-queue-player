@@ -634,6 +634,9 @@ struct ChooseUi {
 mod video {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+    use windows_sys::core::GUID;
     use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetMonitorInfoW, GetStockObject, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -806,6 +809,50 @@ mod video {
                 }
                 SetWindowPos(self.parent, HWND_TOP, want[0], want[1], want[2], want[3], SWP_FRAMECHANGED);
                 true
+            }
+        }
+
+        /// Tells the taskbar that the app window is (or no longer is) fullscreen, through
+        /// ITaskbarList2::MarkFullscreenWindow, so that it goes behind the window while the window
+        /// is active. The shell does not see it by itself: the window is one pixel taller than the
+        /// screen (see fullscreen_rect). Changes nothing else in Windows; the mark ends with the window.
+        pub fn mark_fullscreen(&self, on: bool) {
+            #[repr(C)]
+            struct TaskbarList2Vtbl {
+                _query_interface: usize,
+                _add_ref: usize,
+                _release: usize,
+                hr_init: unsafe extern "system" fn(*mut c_void) -> i32,
+                _add_tab: usize,
+                _delete_tab: usize,
+                _activate_tab: usize,
+                _set_active_alt: usize,
+                mark_fullscreen_window: unsafe extern "system" fn(*mut c_void, HWND, i32) -> i32,
+            }
+            const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56FDF344_FD6D_11D0_958A_006097C9A090);
+            const IID_TASKBAR_LIST2: GUID = GUID::from_u128(0x602D4995_B13A_429B_A66E_1935E44F4317);
+            thread_local! {
+                // one object for the life of the app (created on the UI thread)
+                static LIST: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(null_mut()) };
+            }
+            unsafe {
+                let mut list = LIST.get();
+                if list.is_null() {
+                    // already initialised by the window library: S_FALSE or a mode error, both fine
+                    CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                    let mut out: *mut c_void = null_mut();
+                    if CoCreateInstance(&CLSID_TASKBAR_LIST, null_mut(), CLSCTX_INPROC_SERVER, &IID_TASKBAR_LIST2, &mut out) < 0 || out.is_null() {
+                        return;
+                    }
+                    let vt = *(out as *const *const TaskbarList2Vtbl);
+                    if ((*vt).hr_init)(out) < 0 {
+                        return;
+                    }
+                    LIST.set(out);
+                    list = out;
+                }
+                let vt = *(list as *const *const TaskbarList2Vtbl);
+                ((*vt).mark_fullscreen_window)(list, self.parent, on as i32);
             }
         }
 
@@ -2509,10 +2556,12 @@ impl App {
             }
             // borderless window over the whole screen, sized by hand (see VideoWindow::fill_monitor)
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!on));
-            if on {
-                if let Some(vw) = &self.video {
+            if let Some(vw) = &self.video {
+                if on {
                     vw.fill_monitor();
                 }
+                // the taskbar goes behind the picture (also when it is on the side of the screen)
+                vw.mark_fullscreen(on);
             }
         }
     }

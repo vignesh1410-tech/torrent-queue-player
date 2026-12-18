@@ -1,6 +1,10 @@
 Torrent Queue Player - changes
 ==============================
 
+1.13.4 (2026-12-18)
+
+- Fullscreen now covers the taskbar, also when the taskbar is on the side of the screen. The app tells the taskbar that its window is fullscreen; the taskbar goes behind the picture while the app is in front.
+
 1.13.3 (2026-12-18)
 
 - Section headers in both panels are calmer: normal case instead of capitals, a little bolder, the full width clickable, with a soft fill under the pointer.
