@@ -241,6 +241,7 @@ fn main() -> eframe::Result {
                 fs_before: None,
                 fs_restore: None,
                 fs_toggles: 0,
+                fs_nudged: false,
             }))
         }),
     )
@@ -610,6 +611,8 @@ struct App {
     fs_restore: Option<([i32; 4], bool)>,
     /// Fullscreen changes applied (test dump).
     fs_toggles: u32,
+    /// The taskbar was made to look at the window again after this fullscreen change.
+    fs_nudged: bool,
 }
 
 /// What the user ticked in one torrent's file chooser.
@@ -645,6 +648,7 @@ mod video {
         MF_STRING, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, SW_RESTORE, SWP_FRAMECHANGED, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WNDCLASSW, WindowFromPoint, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
         GWL_EXSTYLE, GetForegroundWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+        SW_SHOWNA, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -854,6 +858,38 @@ mod video {
                 }
                 let vt = *(list as *const *const TaskbarList2Vtbl);
                 ((*vt).mark_fullscreen_window)(list, self.parent, on as i32);
+            }
+        }
+
+        /// Makes the taskbar look at the app window again. The taskbar decides whether to step
+        /// back for a fullscreen window only when a window is activated, not when the active
+        /// window grows to fill the screen: that is why minimising and restoring the app hid it.
+        /// This activates a hidden 1x1 window far off screen and then the app window again, so
+        /// the taskbar sees the app window activated while it is fullscreen. Only when the app
+        /// is already in front; nothing shows on screen.
+        pub fn reactivate(&self) {
+            thread_local! {
+                static NUDGE: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+            }
+            unsafe {
+                if GetForegroundWindow() != self.parent {
+                    return;
+                }
+                let mut w = NUDGE.get();
+                if w.is_null() {
+                    // the video host class is registered in VideoWindow::new
+                    let class = wide("TqpVideoHost");
+                    w = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_POPUP, -32000, -32000, 1, 1, null_mut(), null_mut(), null_mut(), null());
+                    if w.is_null() {
+                        return;
+                    }
+                    NUDGE.set(w);
+                }
+                ShowWindow(w, SW_SHOWNA);
+                SetForegroundWindow(w);
+                SetForegroundWindow(self.parent);
+                ShowWindow(w, SW_HIDE);
+                SetFocus(self.parent);
             }
         }
 
@@ -2555,6 +2591,7 @@ impl App {
             self.fullscreen = on;
             self.fs_at = Some(std::time::Instant::now());
             self.fs_toggles += 1;
+            self.fs_nudged = false;
             if test_bg() {
                 return; // background tests never cover the user's screen
             }
@@ -4754,6 +4791,12 @@ impl eframe::App for App {
                 if self.fullscreen {
                     let front = vw.is_foreground();
                     vw.set_topmost(front || self.on_top);
+                    // once the window has settled over the screen, let the taskbar see it activated
+                    if front && !self.fs_nudged && self.fs_at.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
+                        self.fs_nudged = true;
+                        vw.mark_fullscreen(true);
+                        vw.reactivate();
+                    }
                     if front {
                         ctx.request_repaint_after(Duration::from_millis(250));
                     }
