@@ -142,6 +142,7 @@ Run the tests with `cargo test`.
 
 - mpv runs as a child process and draws into a child window of the app (`--wid`). The app controls it through mpv's JSON IPC pipe.
 - Fullscreen is a borderless app window one pixel taller than the screen. A window exactly the size of the screen lets Windows and the graphics driver present the app's own surface directly and leave out the mpv child window, which shows as a black picture.
+- Because of that extra pixel, Windows does not treat the window as fullscreen by itself, so the taskbar would stay on top. The app marks the window as fullscreen (`ITaskbarList2::MarkFullscreenWindow`) and keeps it above the taskbar while the app is in front. The taskbar re-checks only when a window is activated, so shortly after entering fullscreen the app activates a hidden 1x1 off-screen window and then its own window again. When another app comes forward, the window drops back under it.
 - For an episode that is still downloading, mpv reads from a local HTTP server inside the app. The server reads from librqbit's file stream, which fetches the pieces mpv asks for first.
 - A watched file is not removed from disk while the torrent is active. Its middle is turned into a sparse hole, and the first and last pieces stay, because neighbouring episodes share those pieces.
 
