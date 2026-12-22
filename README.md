@@ -47,6 +47,7 @@ It is written in Rust. Playback runs in [mpv](https://mpv.io), embedded in the a
 - Keyboard layout follows PotPlayer. Options, More settings, Keyboard shortcuts lists every action with its keys; Add key waits for the next key press. Changes are saved in `data\input.conf`; the PotPlayer layout puts everything back. An mpv default layout is included.
 - Light mode in Options; accent colour in Options, More settings, Appearance. Text keeps a contrast of 4.5:1 or more.
 - Media keys (play/pause, next, previous, stop) and an XInput controller work while the window is in front.
+- The episode that plays shows in the Windows media panel (beside the volume flyout) with its position and a picture from it; play, pause, next, previous and the seek bar there control the app. Phone docks that read this panel, such as Orbit, show and control the episode with no extra setup. It can be switched off in Options.
 - Playback pauses when the laptop lid closes, the screen turns off or Windows goes to sleep. The app only listens to these Windows notices.
 - Bookmarks, go to time, A-B repeat, screenshots, copy frame to clipboard.
 - Sleep timer: pause after a number of episodes or minutes. It pauses the video and does nothing else.
@@ -130,6 +131,7 @@ Run the tests with `cargo test`.
 | `src\types.rs` | Settings, commands, view types |
 | `src\keys.rs` | Keyboard shortcuts: the bundled layout and the user's changes |
 | `src\pad.rs` | Media keys and game controller |
+| `src\smtc.rs` | Windows media panel (System Media Transport Controls): now playing, and its buttons |
 | `src\power.rs` | Pause on lid close, screen off or sleep (listens to Windows power notices) |
 | `src\update.rs` | Updater: latest release from this repository, SHA-256 check, file swap |
 | `src\upnp.rs` | Reports whether the router took the port forward |
@@ -137,6 +139,7 @@ Run the tests with `cargo test`.
 | `assets\portable_config\` | mpv configuration: key bindings, uosc options |
 | `fetch-deps.ps1` | Downloads the pinned third-party parts |
 | `package.ps1` | Assembles the portable folder |
+| `scripts\check-exe-version.ps1` | Fails unless an exe carries the version in Cargo.toml; run by `package.ps1` |
 
 ## How it works
 

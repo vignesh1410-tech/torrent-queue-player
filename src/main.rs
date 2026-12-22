@@ -3,6 +3,7 @@
 mod backend;
 mod keys;
 mod pad;
+mod smtc;
 mod phone;
 mod power;
 mod theme;
@@ -234,6 +235,8 @@ fn main() -> eframe::Result {
                 scroll_target: None,
                 video: None,
                 video_tried: false,
+                panel: None,
+                panel_shown: smtc::NowPlaying::default(),
                 sel: Default::default(),
                 sel_anchor: None,
                 win_seen: None,
@@ -595,6 +598,9 @@ struct App {
     /// Child window mpv renders into.
     video: Option<video::VideoWindow>,
     video_tried: bool,
+    /// The Windows media panel (smtc.rs) and what was last sent to it.
+    panel: Option<std::sync::mpsc::Sender<smtc::NowPlaying>>,
+    panel_shown: smtc::NowPlaying,
     /// File chooser state per torrent being chosen.
     choose: HashMap<usize, ChooseUi>,
     /// Playlist rows ticked for a bulk action.
@@ -630,6 +636,38 @@ struct ChooseUi {
     folded: HashSet<u32>,
     /// Row clicked last, for shift-click ranges.
     last: Option<usize>,
+}
+
+/// What the Windows media panel shows for this snapshot (smtc.rs): the episode that plays, or
+/// nothing when nothing plays or the panel is switched off.
+fn now_playing(v: &View, on: bool) -> smtc::NowPlaying {
+    let Some(e) = v.playing.and_then(|id| v.episodes.iter().find(|e| e.id == id)).filter(|_| on) else {
+        return smtc::NowPlaying::default();
+    };
+    let name = without_video_ext(&e.name);
+    let title = match (types::ep_tag(e.season, e.number), e.number) {
+        (Some(tag), _) => format!("{tag} \u{00B7} {name}"),
+        (None, Some(n)) => format!("Episode {n} \u{00B7} {name}"),
+        _ => name.to_string(),
+    };
+    let show = v.sources.iter().find(|s| s.id == e.id.0).map(|s| s.name.clone()).unwrap_or_default();
+    let state = if !v.started || v.buffering {
+        smtc::State::Starting
+    } else if v.paused {
+        smtc::State::Paused
+    } else {
+        smtc::State::Playing
+    };
+    smtc::NowPlaying { title, show, state, pos: v.pos.floor(), dur: v.duration.floor(), thumb: v.now_thumb.clone() }
+}
+
+/// A file name without its video extension ("Show - 01.mkv" -> "Show - 01"); other names stay.
+fn without_video_ext(name: &str) -> &str {
+    const EXT: [&str; 10] = ["mkv", "mp4", "avi", "webm", "m4v", "mov", "ts", "wmv", "flv", "mpg"];
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && EXT.iter().any(|x| x.eq_ignore_ascii_case(ext)) => stem,
+        _ => name,
+    }
 }
 
 /// Native pieces: the child window mpv renders into, and popup menus
@@ -4377,6 +4415,7 @@ impl App {
         ui.label(RichText::new("Media keys and controller").color(TEXT()));
         ui.add(egui::Label::new(muted("The media keys of the keyboard (play/pause, next, previous, stop) work while this window is in front.")).wrap());
         toggle_row(ui, &mut self.settings.media_global, "Media keys in other programs too", "The media keys act on this app while another program is in front. Other players that listen to these keys react as well. Off: only while this window is in front.");
+        toggle_row(ui, &mut self.settings.media_panel, "Show in the Windows media panel", "The episode that plays shows in the media panel beside the volume flyout, with its position and a picture from it. Play, pause, next, previous and the seek bar there control the app. Phone docks such as Orbit read the same panel. Off: the app stays out of it.");
         toggle_row(ui, &mut self.settings.controller, "Use a game controller", "While this window is in front: A plays or pauses, the bumpers go to the previous or next episode, the triggers, the left stick and D-pad left or right seek 5 s, D-pad up or down change the volume. For Xbox-style controllers (XInput).");
         ui.add_space(6.0);
         ui.label(RichText::new("Lid and screen").color(TEXT()));
@@ -4405,6 +4444,14 @@ impl eframe::App for App {
                     self.video = video::VideoWindow::new(w.hwnd.get());
                     if let Some(vw) = &self.video {
                         self.backend.video_hwnd.store(vw.id(), Ordering::Relaxed);
+                    }
+                    // background tests stay out of the panel, which the whole system sees
+                    if !test_bg() || std::env::var_os("TQP_TEST_PANEL").is_some() {
+                        let to_core = self.backend.sender();
+                        self.panel = smtc::start(w.hwnd.get(), move |a| match a {
+                            smtc::Action::Key(name) => to_core.send(Cmd::Pad(name.to_string())),
+                            smtc::Action::Seek(t) => to_core.send(Cmd::Seek(t)),
+                        });
                     }
                 }
             }
@@ -4784,6 +4831,16 @@ impl eframe::App for App {
                 vw.fill_monitor();
             }
         }
+        // the Windows media panel follows the episode that plays
+        if let Some(tx) = &self.panel {
+            let np = now_playing(&v, self.settings.media_panel);
+            if np != self.panel_shown {
+                if tx.send(np.clone()).is_err() {
+                    self.panel = None;
+                }
+                self.panel_shown = np;
+            }
+        }
         // fullscreen: above the taskbar while the app is in front; back to the user's
         // "on top" choice when fullscreen ends or another app comes forward
         if !test_bg() {
@@ -4854,6 +4911,14 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn media_panel_titles_drop_the_video_extension() {
+        assert_eq!(super::without_video_ext("Show - 01.mkv"), "Show - 01");
+        assert_eq!(super::without_video_ext("Show - 01.MP4"), "Show - 01");
+        assert_eq!(super::without_video_ext("Vol. 2 The return"), "Vol. 2 The return");
+        assert_eq!(super::without_video_ext(".mkv"), ".mkv");
+    }
+
     use super::*;
 
     #[test]

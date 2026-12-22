@@ -1,6 +1,6 @@
 [package]
 name = "torrent-queue-player"
-version = "1.13.6"
+version = "1.14.0"
 edition = "2024"
 description = "Queue torrents, stream with mpv on the GPU, prefetch next episodes, auto-delete watched ones."
 
@@ -8,6 +8,7 @@ description = "Queue torrents, stream with mpv on the GPU, prefetch next episode
 anyhow = "1"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Foundation", "Media", "Storage", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_UI_Input_XboxController", "Win32_System_Com"] }
 librqbit = { version = "9.1", features = ["disable-upload"] }
 serde = { version = "1", features = ["derive"] }

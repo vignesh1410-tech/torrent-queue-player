@@ -7,6 +7,7 @@ $root = $PSScriptRoot
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 $exe = Join-Path $targetDir 'release\torrent-queue-player.exe'
 if (-not (Test-Path $exe)) { throw "Not found: $exe. Run 'cargo build --release' first." }
+& (Join-Path $root 'scripts\check-exe-version.ps1') -Exe $exe
 if (-not (Test-Path (Join-Path $root 'dist\mpv\mpv.exe'))) { throw "dist\mpv\mpv.exe is missing. Run '.\fetch-deps.ps1' first." }
 
 $out = Join-Path $root 'out\TorrentQueuePlayer'

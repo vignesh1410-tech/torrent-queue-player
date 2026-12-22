@@ -302,6 +302,8 @@ pub struct Settings {
     pub accent: String,
     /// Media keys act while another program is in front.
     pub media_global: bool,
+    /// The episode that plays shows in the Windows media panel, which phone docks (Orbit) read too.
+    pub media_panel: bool,
     /// A game controller (XInput) controls playback while the window is in front.
     pub controller: bool,
     /// Playback pauses when the lid closes, the screen goes off or Windows goes to sleep.
@@ -814,6 +816,7 @@ impl Default for Settings {
             light_mode: false,
             accent: String::new(),
             media_global: false,
+            media_panel: true,
             controller: true,
             pause_on_lid: true,
             phone: false,
@@ -1013,6 +1016,8 @@ pub struct View {
     pub applied_shader: String,
     /// Length of the video that plays, in seconds (0 until known).
     pub duration: f64,
+    /// A picture from the episode that plays (JPEG), for the Windows media panel.
+    pub now_thumb: Option<std::path::PathBuf>,
     pub paused: bool,
     /// mpv reported a duration: the first frames arrived.
     pub started: bool,

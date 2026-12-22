@@ -51,7 +51,7 @@ uosc 5.13.0
   https://github.com/tomasklaen/uosc
   License text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
 
-tokio (MIT), serde (MIT OR Apache-2.0), rfd (MIT), qrcode (MIT OR Apache-2.0), and other Rust crates
+tokio (MIT), serde (MIT OR Apache-2.0), rfd (MIT), qrcode (MIT OR Apache-2.0), windows (MIT OR Apache-2.0), and other Rust crates
 are used under their respective licenses; see https://crates.io for each.
 
 Full license texts: https://www.gnu.org/licenses/gpl-2.0.txt

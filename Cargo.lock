@@ -4759,7 +4759,7 @@ dependencies = [
 
 [[package]]
 name = "torrent-queue-player"
-version = "1.13.6"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4777,6 +4777,7 @@ dependencies = [
  "socket2",
  "tokio",
  "tracing",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

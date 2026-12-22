@@ -10,6 +10,30 @@ pub static GLOBAL_MEDIA: AtomicBool = AtomicBool::new(false);
 /// "Use a game controller". On at first.
 pub static CONTROLLER: AtomicBool = AtomicBool::new(true);
 
+/// When each media key (next, previous, stop, play/pause) was last pressed, in ms after `epoch`
+/// plus one (0 = never). Kept whether or not the press acted, so that the Windows media panel can
+/// tell a keyboard press from a press in the panel (smtc.rs).
+static PRESSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const MEDIA_VK: [i32; 4] = [0xB0, 0xB1, 0xB2, 0xB3];
+
+fn epoch() -> std::time::Instant {
+    static E: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *E.get_or_init(std::time::Instant::now)
+}
+
+fn note_press(vk: i32) {
+    if let Some(i) = MEDIA_VK.iter().position(|k| *k == vk) {
+        PRESSED[i].store(epoch().elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+    }
+}
+
+/// True when the media key `vk` was pressed within `within` of now.
+pub fn pressed_within(vk: i32, within: std::time::Duration) -> bool {
+    let Some(i) = MEDIA_VK.iter().position(|k| *k == vk) else { return false };
+    let at = PRESSED[i].load(Ordering::Relaxed);
+    at != 0 && (epoch().elapsed().as_millis() as u64 + 1).saturating_sub(at) <= within.as_millis() as u64
+}
+
 pub const A: u16 = 0x1000;
 pub const LEFT_BUMPER: u16 = 0x0100;
 pub const RIGHT_BUMPER: u16 = 0x0200;
@@ -92,8 +116,11 @@ pub fn start(act: impl Fn(&'static str) + Send + 'static) {
             };
             for (i, (vk, name)) in MEDIA.iter().enumerate() {
                 let now = unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000 != 0;
-                if now && !down[i] && (in_front || GLOBAL_MEDIA.load(Ordering::Relaxed)) {
-                    act(name);
+                if now && !down[i] {
+                    note_press(*vk);
+                    if in_front || GLOBAL_MEDIA.load(Ordering::Relaxed) {
+                        act(name);
+                    }
                 }
                 down[i] = now;
             }
@@ -128,6 +155,16 @@ pub fn start(_act: impl Fn(&'static str) + Send + 'static) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_press_is_remembered_for_a_while() {
+        use std::time::Duration;
+        assert!(!super::pressed_within(0xB0, Duration::from_millis(700)));
+        super::note_press(0xB0);
+        assert!(super::pressed_within(0xB0, Duration::from_millis(700)));
+        assert!(!super::pressed_within(0xB1, Duration::from_millis(700)));
+        assert!(!super::pressed_within(0x41, Duration::from_millis(700)));
+    }
+
     use super::*;
 
     #[test]

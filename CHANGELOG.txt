@@ -1,6 +1,13 @@
 Torrent Queue Player - changes
 ==============================
 
+1.14.0 (2026-12-22)
+
+- The episode that plays shows in the Windows media panel, beside the volume flyout: its name, the show, its position and a picture from the episode. Play, pause, next, previous and the seek bar there control the app.
+- Phone docks that read this panel, such as Orbit, now show the episode with its picture and position and control it: play, pause, next and previous episode, and seeking. Nothing to set up.
+- Media keys act once, as before, and "Media keys in other programs too" still decides whether they work while another program is in front.
+- New switch in Options, Keyboard shortcuts: "Show in the Windows media panel" (on). Off keeps the app out of the panel.
+
 1.13.6 (2026-12-19)
 
 - Fullscreen covers the taskbar straight away. Before, the taskbar only stepped back after the app was minimised and opened again from the taskbar: Windows checks for a fullscreen app only when a window is activated. Shortly after entering fullscreen the app now activates its window again, so the taskbar steps back at once. Nothing shows on screen.

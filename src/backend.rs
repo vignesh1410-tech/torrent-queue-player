@@ -96,6 +96,20 @@ impl Backend {
     pub fn send(&self, c: Cmd) {
         let _ = self.tx.send(Msg::Cmd(c));
     }
+
+    /// A sender for other threads (the Windows media panel).
+    pub fn sender(&self) -> CmdSender {
+        CmdSender(self.tx.clone())
+    }
+}
+
+#[derive(Clone)]
+pub struct CmdSender(UnboundedSender<Msg>);
+
+impl CmdSender {
+    pub fn send(&self, c: Cmd) {
+        let _ = self.0.send(Msg::Cmd(c));
+    }
 }
 
 enum Msg {
@@ -362,6 +376,12 @@ struct Core {
     mpv_gen: u64,
     ipc: Option<UnboundedSender<String>>,
     pb: Playback,
+    /// The picture for the Windows media panel: the episode it was taken from, when (it is
+    /// published once mpv had time to write it), which of two files it went to, and the published one.
+    thumb_ep: Option<EpId>,
+    thumb_at: Option<Instant>,
+    thumb_b: bool,
+    now_thumb: Option<(EpId, PathBuf)>,
     stop_chain: bool,
     /// Downloads are stopped by the free-space limit.
     guard: bool,
@@ -1320,6 +1340,10 @@ impl Core {
             mpv_gen: 0,
             ipc: None,
             pb: Playback::default(),
+            thumb_ep: None,
+            thumb_at: None,
+            thumb_b: false,
+            now_thumb: None,
             stop_chain: false,
             guard: false,
             sleep: None,
@@ -2741,6 +2765,7 @@ impl Core {
             self.test_commands();
         }
         self.ticks += 1;
+        self.media_thumb();
         // the episode from last time comes back once its torrent has loaded and the window exists
         if let Some(key) = self.resume_key.clone() {
             let found = self
@@ -2889,6 +2914,7 @@ impl Core {
             playing: self.playing,
             paused: self.pb.paused,
             duration: self.pb.dur,
+            now_thumb: self.now_thumb.as_ref().filter(|(ep, _)| Some(*ep) == self.playing).map(|(_, p)| p.clone()),
             guard: self.guard_text(),
             disk_used: self.disk.values().sum(),
             filler: self.filler.clone(),
@@ -3400,6 +3426,39 @@ impl Core {
             .iter()
             .map(|(k, _)| (*k, uosc_full(&conf, k)))
             .collect()
+    }
+
+    /// Takes one picture of the episode that plays for the Windows media panel (smtc.rs), a little
+    /// way in so that it is not a black first frame or the title card, and publishes it once mpv
+    /// wrote it. Two files take turns, so that the panel sees a new file for a new episode. Only the
+    /// video, without subtitles; the files stay in the data folder and are written over.
+    fn media_thumb(&mut self) {
+        let Some(ep) = self.playing else { return };
+        if !self.settings.media_panel {
+            return;
+        }
+        if self.thumb_ep == Some(ep) {
+            if self.thumb_at.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
+                self.thumb_at = None;
+                let path = self.thumb_path();
+                if path.is_file() {
+                    self.now_thumb = Some((ep, path));
+                }
+            }
+            return;
+        }
+        let at = if self.pb.dur > 0.0 { (self.pb.dur * 0.08).clamp(5.0, 150.0) } else { f64::MAX };
+        if self.pb.dur > 0.0 && !self.pb.paused && !self.pb.buffering && self.pb.pos >= at {
+            self.thumb_b = !self.thumb_b;
+            let path = self.thumb_path();
+            self.mpv_send(json!(["screenshot-to-file", path.to_string_lossy(), "video"]));
+            self.thumb_ep = Some(ep);
+            self.thumb_at = Some(Instant::now());
+        }
+    }
+
+    fn thumb_path(&self) -> PathBuf {
+        self.paths.data_dir.join(if self.thumb_b { "now-playing-b.jpg" } else { "now-playing-a.jpg" })
     }
 
     fn mpv_send(&self, command: Value) {
@@ -4525,6 +4584,9 @@ impl Core {
                             self.mpv_send(json!(["script-binding", "uosc/flash-pause-indicator"]));
                         }
                         "play-pause" => self.play(None),
+                        // the Windows media panel (smtc.rs) says play or pause, not toggle
+                        "play" if playing => self.mpv_send(json!(["set_property", "pause", false])),
+                        "play" => self.play(None),
                         // lid closed, screen off or Windows going to sleep
                         "pause" if playing => self.mpv_send(json!(["set_property", "pause", true])),
                         "next" if playing => self.remote(&["next".to_string()]),
